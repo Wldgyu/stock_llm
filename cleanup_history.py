@@ -25,9 +25,21 @@ def cleanup_history(db_path, days=30, apply=False, now=None):
         protected = set(latest.values())
         columns = {row[1] for row in conn.execute('PRAGMA table_info(analysis_log)')}
         if 'target_t1' in columns:
-            protected.update(row[0] for row in conn.execute(
-                'SELECT id FROM analysis_log WHERE target_t1 IS NOT NULL'
+            # 종목별 최근 30개 고유 목표일(target_t1)의 최신 사전 예측 1건과
+            # 아직 최종(T+7) 평가가 끝나지 않은 행만 보호해 30일 지난 중복/만료 로그는 정리되도록 합니다.
+            rows_with_targets = list(conn.execute(
+                'SELECT id, name, target_t1'
+                + (', t7_actual_close' if 't7_actual_close' in columns else ', NULL')
+                + ' FROM analysis_log WHERE target_t1 IS NOT NULL ORDER BY target_t1 DESC, id DESC'
             ))
+            kept_targets = {}
+            for row_id, name, target_t1, t7_actual in rows_with_targets:
+                if t7_actual is None:
+                    protected.add(row_id)
+                per_stock = kept_targets.setdefault(name, {})
+                if target_t1 not in per_stock and len(per_stock) < 30:
+                    per_stock[target_t1] = row_id
+                    protected.add(row_id)
         persons=[]
         linked=False
         if 'persona_discussion_log' in tables:

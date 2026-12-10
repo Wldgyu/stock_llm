@@ -61,6 +61,31 @@ class AnalysisStorageTests(unittest.TestCase):
             self.assertEqual(json.loads(row[2])[0]['id'], 'N1')
             self.assertEqual(result['analysis_id'], 1)
 
+    def test_cleanup_history_prunes_old_duplicate_targets_but_keeps_recent_30(self):
+        from cleanup_history import cleanup_history
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_file = str(Path(directory) / 'cleanup.db')
+            with closing(sqlite3.connect(db_file)) as conn, conn:
+                conn.execute(
+                    'CREATE TABLE analysis_log (id INTEGER PRIMARY KEY, name TEXT, timestamp TEXT, '
+                    'target_t1 TEXT, t7_actual_close REAL)'
+                )
+                # 60일 전 동일 목표일에 대한 중복 실행 2건(id=1 구버전, id=2 최신) + 최근 1건(id=3)
+                conn.executemany(
+                    'INSERT INTO analysis_log VALUES (?, ?, ?, ?, ?)',
+                    [
+                        (1, '삼성전자', '2026-08-01 10:00:00', '2026-08-02', 70000.0),
+                        (2, '삼성전자', '2026-08-01 11:00:00', '2026-08-02', 70000.0),
+                        (3, '삼성전자', '2026-10-01 10:00:00', '2026-10-02', None),
+                    ],
+                )
+            res = cleanup_history(db_file, days=30, apply=True, now=datetime(2026, 10, 5, 12, 0, 0))
+            self.assertEqual(res['ml'], 1)
+            with closing(sqlite3.connect(db_file)) as conn:
+                remaining = [r[0] for r in conn.execute('SELECT id FROM analysis_log ORDER BY id').fetchall()]
+            self.assertEqual(remaining, [2, 3])
+
 
 if __name__ == '__main__':
     unittest.main()
