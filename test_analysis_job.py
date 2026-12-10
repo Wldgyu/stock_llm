@@ -34,12 +34,21 @@ class AnalysisJobTests(unittest.TestCase):
             response = self.post({'name': '삼성전자', 'mode': 'professional'})
             self.assertEqual(response.status_code, 202)
             self.assertEqual(response.json['status'], 'running')
+            self.assertEqual(response.json['symbol'], '005930.KS')
             self.assertEqual(self.post({'name': '인텔', 'mode': 'simple'}).status_code, 409)
             self.assertEqual(self.client.get('/api/analysis-job').json['name'], '삼성전자')
+
+    def test_dynamic_searched_stock_analysis_job(self):
+        with patch.object(app.threading, 'Thread', FakeThread):
+            response = self.post({'name': '카카오', 'symbol': '035720.KS', 'mode': 'simple'})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json['name'], '카카오')
+            self.assertEqual(response.json['symbol'], '035720.KS')
 
     def test_rejects_remote_and_invalid_requests(self):
         self.assertEqual(self.post({'name': '삼성전자', 'mode': 'simple'}, '192.168.1.2').status_code, 403)
         self.assertEqual(self.post({'name': 'unknown', 'mode': 'simple'}).status_code, 400)
+        self.assertEqual(self.post({'name': 'bad', 'symbol': 'INVALID SYMBOL!', 'mode': 'simple'}).status_code, 400)
         self.assertEqual(self.post(['삼성전자', 'simple']).status_code, 400)
 
     def test_partial_status_and_news_sources_in_api(self):

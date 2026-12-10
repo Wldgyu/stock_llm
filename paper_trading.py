@@ -1,0 +1,358 @@
+# -*- coding: utf-8 -*-
+"""가상 시드머니 모의투자(Paper Trading) 엔진.
+
+SQLite에 가상 계좌·보유 종목·매매 이력을 영구 저장하며,
+원화(KRW) / 달러(USD) 통화를 환율(KRW=X) 기준으로 자동 환산해
+실시간 평가손익과 실현손익을 계산합니다.
+"""
+
+from datetime import datetime
+import math
+
+DEFAULT_INITIAL_CASH = 30_000_000.0
+DEFAULT_USD_KRW = 1350.0
+DEFAULT_FX_RATES = {
+    "KRW": 1.0,
+    "USD": 1350.0,
+    "JPY": 9.0,
+    "HKD": 173.0,
+    "GBP": 1750.0,
+    "CAD": 980.0,
+    "EUR": 1480.0,
+}
+FEE_RATE = 0.001  # 편도 수수료 0.10% (10bp)
+
+
+def init_paper_tables(connection):
+    """모의투자 계좌·보유 종목·거래 내역 테이블을 생성합니다."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_account (
+            id            INTEGER PRIMARY KEY CHECK (id = 1),
+            initial_cash  REAL NOT NULL,
+            cash          REAL NOT NULL,
+            realized_pnl  REAL NOT NULL DEFAULT 0.0,
+            updated_at    TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_positions (
+            symbol          TEXT PRIMARY KEY,
+            name            TEXT NOT NULL,
+            currency        TEXT NOT NULL DEFAULT 'KRW',
+            quantity        REAL NOT NULL,
+            avg_price       REAL NOT NULL,
+            avg_cost_krw    REAL NOT NULL,
+            updated_at      TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_trades (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp    TEXT NOT NULL,
+            symbol       TEXT NOT NULL,
+            name         TEXT NOT NULL,
+            side         TEXT NOT NULL,
+            quantity     REAL NOT NULL,
+            price        REAL NOT NULL,
+            currency     TEXT NOT NULL,
+            fx_rate      REAL NOT NULL,
+            amount_krw   REAL NOT NULL,
+            fee_krw      REAL NOT NULL,
+            realized_pnl REAL
+        )
+        """
+    )
+    row = connection.execute("SELECT id FROM paper_account WHERE id = 1").fetchone()
+    if not row:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        connection.execute(
+            """
+            INSERT INTO paper_account (id, initial_cash, cash, realized_pnl, updated_at)
+            VALUES (1, ?, ?, 0.0, ?)
+            """,
+            (DEFAULT_INITIAL_CASH, DEFAULT_INITIAL_CASH, now),
+        )
+    connection.commit()
+
+
+def _fx_multiplier(currency, fx_rates=None):
+    """통화별 KRW 환산 배수를 반환합니다. 숫자(float)가 전달되면 USD 환율로 해석합니다."""
+    cur = (currency or "KRW").upper()
+    if cur == "KRW":
+        return 1.0
+    if isinstance(fx_rates, dict):
+        rate = fx_rates.get(cur)
+        if rate is not None:
+            rate = float(rate)
+            if math.isfinite(rate) and rate > 0:
+                return rate
+        return DEFAULT_FX_RATES.get(cur, DEFAULT_USD_KRW)
+    if cur == "USD" and fx_rates is not None:
+        rate = float(fx_rates)
+        if math.isfinite(rate) and rate > 0:
+            return rate
+    return DEFAULT_FX_RATES.get(cur, DEFAULT_USD_KRW)
+
+
+def reset_account(connection, initial_cash=DEFAULT_INITIAL_CASH):
+    """가상 계좌를 초기화하고 보유 포지션과 거래 이력을 비웁니다."""
+    init_paper_tables(connection)
+    initial_cash = float(initial_cash)
+    if not math.isfinite(initial_cash) or initial_cash < 100_000 or initial_cash > 10_000_000_000:
+        raise ValueError("초기 시드머니는 10만원 이상 100억원 이하로 입력하세요.")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute("DELETE FROM paper_positions")
+        connection.execute("DELETE FROM paper_trades")
+        connection.execute(
+            """
+            UPDATE paper_account
+            SET initial_cash = ?, cash = ?, realized_pnl = 0.0, updated_at = ?
+            WHERE id = 1
+            """,
+            (initial_cash, initial_cash, now),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def execute_order(
+    connection,
+    *,
+    symbol: str,
+    name: str,
+    side: str,
+    quantity: float,
+    price: float,
+    currency: str = "KRW",
+    usd_krw: float = DEFAULT_USD_KRW,
+    fx_rates: dict = None,
+):
+    """시장가 매수(buy) 또는 매도(sell) 주문을 원자적 트랜잭션으로 체결합니다."""
+    init_paper_tables(connection)
+    side = (side or "").strip().lower()
+    if side not in ("buy", "sell"):
+        raise ValueError("주문 구분은 buy 또는 sell이어야 합니다.")
+    symbol = (symbol or "").strip().upper()
+    name = (name or symbol).strip()
+    if not symbol:
+        raise ValueError("종목 코드가 필요합니다.")
+
+    try:
+        qty = float(quantity)
+        unit_price = float(price)
+    except (TypeError, ValueError):
+        raise ValueError("수량과 가격은 숫자여야 합니다.")
+
+    if not math.isfinite(qty) or qty <= 0:
+        raise ValueError("주문 수량은 0보다 커야 합니다.")
+    if not math.isfinite(unit_price) or unit_price <= 0:
+        raise ValueError("유효한 체결 가격이 필요합니다.")
+
+    rate_source = fx_rates if fx_rates is not None else usd_krw
+    fx = _fx_multiplier(currency, rate_source)
+    unit_krw = unit_price * fx
+    gross_krw = qty * unit_krw
+    fee_krw = gross_krw * FEE_RATE
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        account = dict(
+            connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+        )
+        pos_row = connection.execute(
+            "SELECT * FROM paper_positions WHERE symbol = ?", (symbol,)
+        ).fetchone()
+        pos = dict(pos_row) if pos_row else None
+
+        realized_delta = None
+        if side == "buy":
+            total_cost = gross_krw + fee_krw
+            if total_cost > account["cash"] + 1e-6:
+                raise ValueError(
+                    f"가상 현금이 부족합니다. (필요: {total_cost:,.0f}원 / 보유: {account['cash']:,.0f}원)"
+                )
+            new_cash = max(0.0, account["cash"] - total_cost)
+            if pos:
+                new_qty = pos["quantity"] + qty
+                new_avg_price = (pos["quantity"] * pos["avg_price"] + qty * unit_price) / new_qty
+                new_avg_krw = (pos["quantity"] * pos["avg_cost_krw"] + total_cost) / new_qty
+                connection.execute(
+                    """
+                    UPDATE paper_positions
+                    SET name = ?, currency = ?, quantity = ?, avg_price = ?, avg_cost_krw = ?, updated_at = ?
+                    WHERE symbol = ?
+                    """,
+                    (name, currency.upper(), new_qty, new_avg_price, new_avg_krw, now, symbol),
+                )
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO paper_positions (symbol, name, currency, quantity, avg_price, avg_cost_krw, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (symbol, name, currency.upper(), qty, unit_price, total_cost / qty, now),
+                )
+            new_realized = account["realized_pnl"]
+        else:
+            if not pos or pos["quantity"] + 1e-9 < qty:
+                held = pos["quantity"] if pos else 0.0
+                raise ValueError(f"보유 수량이 부족합니다. (보유: {held:g}주 / 요청: {qty:g}주)")
+            net_proceeds = gross_krw - fee_krw
+            cost_basis = pos["avg_cost_krw"] * qty
+            realized_delta = net_proceeds - cost_basis
+            new_cash = account["cash"] + net_proceeds
+            new_realized = account["realized_pnl"] + realized_delta
+            remaining = pos["quantity"] - qty
+            if remaining <= 1e-9:
+                connection.execute("DELETE FROM paper_positions WHERE symbol = ?", (symbol,))
+            else:
+                connection.execute(
+                    "UPDATE paper_positions SET quantity = ?, updated_at = ? WHERE symbol = ?",
+                    (remaining, now, symbol),
+                )
+
+        connection.execute(
+            "UPDATE paper_account SET cash = ?, realized_pnl = ?, updated_at = ? WHERE id = 1",
+            (new_cash, new_realized, now),
+        )
+        cursor = connection.execute(
+            """
+            INSERT INTO paper_trades
+            (timestamp, symbol, name, side, quantity, price, currency, fx_rate, amount_krw, fee_krw, realized_pnl)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                symbol,
+                name,
+                side,
+                qty,
+                unit_price,
+                currency.upper(),
+                fx,
+                gross_krw,
+                fee_krw,
+                realized_delta,
+            ),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    return {
+        "trade_id": cursor.lastrowid,
+        "timestamp": now,
+        "symbol": symbol,
+        "name": name,
+        "side": side,
+        "quantity": qty,
+        "price": unit_price,
+        "currency": currency.upper(),
+        "fx_rate": fx,
+        "amount_krw": round(gross_krw, 2),
+        "fee_krw": round(fee_krw, 2),
+        "realized_pnl": round(realized_delta, 2) if realized_delta is not None else None,
+    }
+
+
+def get_portfolio_summary(connection, live_prices=None, usd_krw=DEFAULT_USD_KRW, fx_rates=None):
+    """계좌 잔고, 보유 포지션별 실시간 평가손익, 최근 거래 이력을 반환합니다."""
+    init_paper_tables(connection)
+    live_prices = live_prices or {}
+    rate_source = fx_rates if fx_rates is not None else usd_krw
+    resolved_fx = dict(DEFAULT_FX_RATES)
+    if isinstance(rate_source, dict):
+        for k, v in rate_source.items():
+            if v is not None and math.isfinite(float(v)) and float(v) > 0:
+                resolved_fx[k.upper()] = float(v)
+    elif rate_source is not None and math.isfinite(float(rate_source)) and float(rate_source) > 0:
+        resolved_fx["USD"] = float(rate_source)
+
+    account = dict(
+        connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+    )
+    position_rows = [
+        dict(row)
+        for row in connection.execute(
+            "SELECT * FROM paper_positions ORDER BY updated_at DESC"
+        ).fetchall()
+    ]
+    trades = [
+        dict(row)
+        for row in connection.execute(
+            "SELECT * FROM paper_trades ORDER BY id DESC LIMIT 50"
+        ).fetchall()
+    ]
+
+    positions = []
+    total_market_value_krw = 0.0
+    total_cost_krw = 0.0
+    for pos in position_rows:
+        symbol = pos["symbol"]
+        currency = pos["currency"]
+        fx = _fx_multiplier(currency, resolved_fx)
+        current_price = live_prices.get(symbol)
+        if current_price is None or not math.isfinite(float(current_price)):
+            current_price = pos["avg_price"]
+        else:
+            current_price = float(current_price)
+
+        market_value_krw = current_price * fx * pos["quantity"]
+        cost_krw = pos["avg_cost_krw"] * pos["quantity"]
+        unrealized_pnl = market_value_krw - cost_krw
+        return_pct = (unrealized_pnl / cost_krw * 100.0) if cost_krw > 0 else 0.0
+
+        total_market_value_krw += market_value_krw
+        total_cost_krw += cost_krw
+        positions.append(
+            {
+                "symbol": symbol,
+                "name": pos["name"],
+                "currency": currency,
+                "quantity": pos["quantity"],
+                "avg_price": round(pos["avg_price"], 4),
+                "current_price": round(current_price, 4),
+                "fx_rate": round(fx, 4),
+                "cost_krw": round(cost_krw, 0),
+                "market_value_krw": round(market_value_krw, 0),
+                "unrealized_pnl": round(unrealized_pnl, 0),
+                "return_pct": round(return_pct, 2),
+                "updated_at": pos["updated_at"],
+            }
+        )
+
+    cash = float(account["cash"])
+    initial_cash = float(account["initial_cash"])
+    total_equity = cash + total_market_value_krw
+    total_pnl = total_equity - initial_cash
+    total_return_pct = (total_pnl / initial_cash * 100.0) if initial_cash > 0 else 0.0
+    unrealized_total = total_market_value_krw - total_cost_krw
+
+    return {
+        "initial_cash": round(initial_cash, 0),
+        "cash": round(cash, 0),
+        "market_value_krw": round(total_market_value_krw, 0),
+        "total_equity": round(total_equity, 0),
+        "realized_pnl": round(float(account["realized_pnl"]), 0),
+        "unrealized_pnl": round(unrealized_total, 0),
+        "total_pnl": round(total_pnl, 0),
+        "total_return_pct": round(total_return_pct, 2),
+        "usd_krw": round(resolved_fx["USD"], 2),
+        "fx_rates": {k: round(v, 4) for k, v in resolved_fx.items()},
+        "fee_rate_pct": round(FEE_RATE * 100, 2),
+        "positions": positions,
+        "trades": trades,
+        "updated_at": account["updated_at"],
+    }

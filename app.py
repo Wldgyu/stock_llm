@@ -20,6 +20,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from database import DB_PATH, connect_db, table_exists
+import paper_trading
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,9 +44,11 @@ _price_cache = {}
 _candle_cache = {}
 _dynamic_watchlist = {}
 _cache_lock = threading.Lock()
+_paper_order_lock = threading.Lock()
 _poll_thread = None
 _analysis_job_lock = threading.Lock()
-_analysis_job = {"status": "idle", "name": None, "mode": None, "message": ""}
+_analysis_job = {"status": "idle", "name": None, "symbol": None, "mode": None, "message": ""}
+_fx_cache = {}  # {currency: {"rate": float, "fetched_at": float}}
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.^=-]{1,24}$")
 
 
@@ -164,6 +167,30 @@ def _poll_prices():
                 for item in _dynamic_watchlist.values()
             ]
 
+        # 보유 중인 모의투자 종목도 서버 재시작 직후부터 실시간 폴링 대상에 포함합니다.
+        try:
+            conn_poll = get_connection()
+            try:
+                if table_exists(conn_poll, "paper_positions"):
+                    for row in conn_poll.execute(
+                        "SELECT symbol, name, currency FROM paper_positions"
+                    ).fetchall():
+                        dynamic_items.append(
+                            (
+                                row["name"],
+                                {
+                                    "name": row["name"],
+                                    "symbol": row["symbol"],
+                                    "currency": row["currency"],
+                                    "exchange": "",
+                                },
+                            )
+                        )
+            finally:
+                conn_poll.close()
+        except Exception as exc:
+            print(f"[실시간 시세] 모의투자 보유 종목 조회 실패: {exc}")
+
         targets = list(WATCHLIST.items()) + dynamic_items
         seen_symbols = set()
         for name, meta in targets:
@@ -209,8 +236,8 @@ def _calculate_indicators(frame):
     frame["BB_LOW"] = frame["MA20"] - (2 * rolling_std)
 
     delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     relative_strength = gain / (loss + 1e-9)
     frame["RSI"] = 100 - (100 / (1 + relative_strength))
     fast = close.ewm(span=12, adjust=False, min_periods=12).mean()
@@ -401,9 +428,7 @@ def _stock_payload(name, analysis=None, persona=None):
     return {
         "name": name,
         "symbol": symbol,
-        "currency": quote.get("currency") or watch.get("currency") or (
-            "KRW" if symbol.endswith(".KS") else "USD"
-        ),
+        "currency": quote.get("currency") or watch.get("currency") or _currency_for_symbol(symbol),
         "exchange": quote.get("exchange") or watch.get("exchange", ""),
         "price": quote.get("price"),
         "change": quote.get("change"),
@@ -450,6 +475,11 @@ def frontend_script():
     return send_from_directory(BASE_DIR, "app.js")
 
 
+@app.route("/t1_report.js")
+def frontend_oos_report_script():
+    return send_from_directory(BASE_DIR, "t1_report.js")
+
+
 @app.route("/style.css")
 def frontend_style():
     return send_from_directory(BASE_DIR, "style.css")
@@ -467,19 +497,28 @@ def api_search():
     results = []
     seen_symbols = set()
 
+    # ── DB에서 분석 이력이 있는 동적 종목도 바로 찾고 표시할 수 있도록 조회합니다.
+    analyzed_names = set()
+    conn_search = get_connection()
+    try:
+        analyzed_names = set(_latest_analysis_map(conn_search).keys())
+    finally:
+        conn_search.close()
+
     def add_result(name, symbol, exchange, quote_type="EQUITY"):
         symbol = str(symbol or "").strip().upper()
         if not SYMBOL_PATTERN.fullmatch(symbol) or symbol in seen_symbols:
             return
         tracked_name = SYMBOL_TO_NAME.get(symbol)
+        final_name = tracked_name or str(name or symbol)
         results.append(
             {
-                "name": tracked_name or str(name or symbol),
+                "name": final_name,
                 "symbol": symbol,
                 "exchange": str(exchange or ""),
                 "currency": _currency_for_symbol(symbol),
                 "quote_type": quote_type,
-                "tracked": tracked_name is not None,
+                "tracked": tracked_name is not None or final_name in analyzed_names,
                 "search_result": True,
             }
         )
@@ -603,15 +642,13 @@ def api_stock_detail(name):
         if name not in WATCHLIST and not analysis and not persona:
             return jsonify({"error": f"종목 '{name}' 데이터가 없습니다."}), 404
 
-        history = []
-        if analysis:
-            history = [
-                dict(row)
-                for row in connection.execute(
-                    "SELECT * FROM analysis_log WHERE name=? ORDER BY id DESC LIMIT 30",
-                    (name,),
-                ).fetchall()
-            ]
+        history_count = (
+            connection.execute(
+                "SELECT COUNT(*) FROM analysis_log WHERE name=?", (name,)
+            ).fetchone()[0]
+            if analysis
+            else 0
+        )
 
         stock = _stock_payload(name, analysis, persona)
         latest = dict(analysis) if analysis else {
@@ -641,13 +678,7 @@ def api_stock_detail(name):
         stock.update(
             {
                 "latest": latest,
-                "history_count": len(history),
-                "analysis_chart": {
-                    "labels": [row.get("timestamp", "")[:16] for row in reversed(history)],
-                    "prices": [row.get("last_close") for row in reversed(history)],
-                    "pred_low": [row.get("pred_low") for row in reversed(history)],
-                    "pred_high": [row.get("pred_high") for row in reversed(history)],
-                },
+                "history_count": history_count,
                 "message": None if analysis else "이 종목은 실시간 데이터만 제공됩니다.",
             }
         )
@@ -734,11 +765,13 @@ def api_stock_ai(name):
         connection.close()
 
 
-def _run_analysis_job(name, mode):
+def _run_analysis_job(name, symbol, mode):
     """별도 Python 프로세스에서 한 종목을 분석하고 진행 상황을 보관합니다."""
     global _analysis_job
-    command = [sys.executable, "-B", "-u", os.path.join(BASE_DIR, "llm_stock.py"),
-               "--mode", mode, "--name", name]
+    command = [
+        sys.executable, "-B", "-u", os.path.join(BASE_DIR, "llm_stock.py"),
+        "--mode", mode, "--name", name, "--symbol", symbol,
+    ]
     try:
         with subprocess.Popen(
             command, cwd=BASE_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -771,35 +804,241 @@ def _run_analysis_job(name, mode):
             _analysis_job["message"] = f"분석 시작 실패: {exc}"
 
 
+def _parse_local_json_request(forbidden_message, allow_empty=False):
+    """로컬 전용 JSON POST 요청의 출처·형식을 공통 검증합니다."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return None, (jsonify({"error": forbidden_message}), 403)
+    if not allow_empty and not request.is_json:
+        return None, (jsonify({"error": "JSON 요청이 필요합니다."}), 415)
+    payload = request.get_json(silent=True)
+    if payload is None:
+        if allow_empty:
+            return {}, None
+        return None, (jsonify({"error": "JSON 객체가 필요합니다."}), 400)
+    if not isinstance(payload, dict):
+        return None, (jsonify({"error": "JSON 객체가 필요합니다."}), 400)
+    return payload, None
+
+
 @app.route("/api/analysis-job", methods=["GET", "POST"])
 def api_analysis_job():
     global _analysis_job
     if request.method == "GET":
         with _analysis_job_lock:
             return jsonify(dict(_analysis_job))
-    if request.remote_addr not in ("127.0.0.1", "::1"):
-        return jsonify({"error": "분석 시작은 이 컴퓨터에서만 가능합니다."}), 403
-    if not request.is_json:
-        return jsonify({"error": "JSON 요청이 필요합니다."}), 415
-    payload = request.get_json(silent=True) or {}
-    if not isinstance(payload, dict):
-        return jsonify({"error": "JSON 객체가 필요합니다."}), 400
-    name, mode = payload.get("name"), payload.get("mode")
-    if name not in ("삼성전자", "엔비디아", "인텔") or mode not in ("simple", "professional"):
-        return jsonify({"error": "지원하지 않는 종목 또는 분석 모드입니다."}), 400
+    payload, error_response = _parse_local_json_request("분석 시작은 이 컴퓨터에서만 가능합니다.")
+    if error_response:
+        return error_response
+    name = str(payload.get("name") or "").strip()[:100]
+    mode = payload.get("mode")
+    raw_symbol = str(payload.get("symbol") or "").strip().upper()
+    if not raw_symbol and name in WATCHLIST:
+        raw_symbol = WATCHLIST[name]["symbol"]
+    if not name or not raw_symbol or not SYMBOL_PATTERN.fullmatch(raw_symbol) or mode not in ("simple", "professional"):
+        return jsonify({"error": "유효한 종목명·심볼 또는 분석 모드가 필요합니다."}), 400
     with _analysis_job_lock:
         if _analysis_job["status"] == "running":
             return jsonify({"error": "다른 분석이 진행 중입니다.", **_analysis_job}), 409
-        _analysis_job = {"status": "running", "name": name, "mode": mode,
-                         "message": "분석 프로세스를 시작하는 중..."}
+        _analysis_job = {
+            "status": "running", "name": name, "symbol": raw_symbol, "mode": mode,
+            "message": f"{name}({raw_symbol}) 분석 프로세스를 시작하는 중...",
+        }
     try:
-        threading.Thread(target=_run_analysis_job, args=(name, mode), daemon=True).start()
+        threading.Thread(target=_run_analysis_job, args=(name, raw_symbol, mode), daemon=True).start()
     except Exception as exc:
         with _analysis_job_lock:
             _analysis_job["status"] = "failed"
             _analysis_job["message"] = f"분석 작업 시작 실패: {exc}"
         return jsonify(dict(_analysis_job)), 500
     return jsonify(dict(_analysis_job)), 202
+
+
+# ---------------------------------------------------------------------------
+# 가상 모의투자 (Paper Trading) API
+# ---------------------------------------------------------------------------
+FX_TICKERS = {
+    "USD": "KRW=X",
+    "JPY": "JPYKRW=X",
+    "HKD": "HKDKRW=X",
+    "GBP": "GBPKRW=X",
+    "CAD": "CADKRW=X",
+    "EUR": "EURKRW=X",
+}
+
+
+def _get_fx_rate(currency):
+    """통화별 대원화(KRW) 환율을 조회·캐시합니다(10분 TTL)."""
+    cur = (currency or "KRW").upper()
+    if cur == "KRW":
+        return 1.0
+    now = time.time()
+    cached = _fx_cache.get(cur)
+    if cached and now - cached["fetched_at"] < 600:
+        return cached["rate"]
+
+    rate = None
+    ticker_sym = FX_TICKERS.get(cur)
+    if ticker_sym:
+        try:
+            history = yf.Ticker(ticker_sym).history(period="5d", interval="1d")
+            if not history.empty:
+                rate = _to_float(history["Close"].dropna().iloc[-1])
+        except Exception as exc:
+            app.logger.warning("%s/KRW 환율 조회 실패: %s", cur, exc)
+    if rate is None and cur == "USD":
+        conn = get_connection()
+        try:
+            if table_exists(conn, "analysis_log"):
+                row = conn.execute(
+                    "SELECT usd_krw FROM analysis_log WHERE usd_krw IS NOT NULL ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    rate = _to_float(row["usd_krw"])
+        finally:
+            conn.close()
+    if rate is None or rate <= 0:
+        rate = paper_trading.DEFAULT_FX_RATES.get(cur, paper_trading.DEFAULT_USD_KRW)
+    _fx_cache[cur] = {"rate": float(rate), "fetched_at": now}
+    return float(rate)
+
+
+def _get_usd_krw_rate():
+    """USD/KRW 환율을 반환합니다(하위 호환 래퍼)."""
+    return _get_fx_rate("USD")
+
+
+def _get_fx_rates_for(currencies):
+    """요청된 통화 집합(+USD 기본 포함)의 최신 환율 사전을 반환합니다."""
+    rates = {"KRW": 1.0, "USD": _get_usd_krw_rate()}
+    for cur in currencies:
+        code = (cur or "KRW").upper()
+        if code not in rates:
+            rates[code] = _get_fx_rate(code)
+    return rates
+
+
+def _resolve_live_price(symbol, name, currency, exchange="", force_refresh=False):
+    """최신 체결 가격을 조회합니다. force_refresh=True면 캐시보다 실시간 시세를 우선합니다."""
+    symbol = symbol.upper()
+    if not force_refresh:
+        with _cache_lock:
+            cached = _price_cache.get(symbol)
+        if cached and cached.get("price"):
+            return float(cached["price"])
+    try:
+        quote = _quote_for(name, {"symbol": symbol, "currency": currency, "exchange": exchange})
+        if quote and quote.get("price"):
+            with _cache_lock:
+                _price_cache[symbol] = quote
+            return float(quote["price"])
+    except Exception as exc:
+        app.logger.warning("%s 실시간 시세 조회 실패: %s", symbol, exc)
+    if force_refresh:
+        with _cache_lock:
+            cached = _price_cache.get(symbol)
+        if cached and cached.get("price"):
+            return float(cached["price"])
+    return None
+
+
+@app.route("/api/paper/portfolio")
+def api_paper_portfolio():
+    connection = get_connection()
+    try:
+        paper_trading.init_paper_tables(connection)
+        pos_rows = connection.execute(
+            "SELECT symbol, name, currency FROM paper_positions"
+        ).fetchall()
+        live_prices = {}
+        with _cache_lock:
+            for symbol, quote in _price_cache.items():
+                if quote.get("price") is not None:
+                    live_prices[symbol] = quote["price"]
+        currencies = {"USD"}
+        for row in pos_rows:
+            sym = row["symbol"]
+            currencies.add(row["currency"])
+            _register_dynamic_stock(row["name"], sym, row["currency"], "")
+            if sym not in live_prices:
+                price = _resolve_live_price(sym, row["name"], row["currency"])
+                if price is not None:
+                    live_prices[sym] = price
+        fx_rates = _get_fx_rates_for(currencies)
+        return jsonify(paper_trading.get_portfolio_summary(connection, live_prices, fx_rates=fx_rates))
+    finally:
+        connection.close()
+
+
+@app.route("/api/paper/order", methods=["POST"])
+def api_paper_order():
+    payload, error_response = _parse_local_json_request("모의투자 주문은 로컬 환경에서만 가능합니다.")
+    if error_response:
+        return error_response
+
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    name = str(payload.get("name") or symbol).strip()[:100]
+    side = str(payload.get("side") or "").strip().lower()
+    quantity = payload.get("quantity")
+    currency = str(payload.get("currency") or _currency_for_symbol(symbol)).strip().upper()[:8]
+    if not symbol or not SYMBOL_PATTERN.fullmatch(symbol):
+        return jsonify({"error": "올바른 종목 코드가 필요합니다."}), 400
+
+    price = _resolve_live_price(symbol, name, currency, force_refresh=True)
+    if price is None:
+        price = _to_float(payload.get("price"))
+    if price is None or price <= 0:
+        return jsonify({"error": "현재 시세를 가져올 수 없어 주문을 체결할 수 없습니다."}), 400
+
+    fx_rates = _get_fx_rates_for({currency, "USD"})
+    with _paper_order_lock:
+        connection = get_connection()
+        try:
+            trade = paper_trading.execute_order(
+                connection,
+                symbol=symbol,
+                name=name,
+                side=side,
+                quantity=quantity,
+                price=price,
+                currency=currency,
+                fx_rates=fx_rates,
+            )
+            _register_dynamic_stock(name, symbol, currency, "")
+            with _cache_lock:
+                live_prices = {s: q["price"] for s, q in _price_cache.items() if q.get("price") is not None}
+            live_prices[symbol] = price
+            pos_currencies = {
+                row["currency"]
+                for row in connection.execute("SELECT DISTINCT currency FROM paper_positions").fetchall()
+            }
+            if pos_currencies - set(fx_rates):
+                fx_rates = _get_fx_rates_for(pos_currencies | {currency, "USD"})
+            portfolio = paper_trading.get_portfolio_summary(connection, live_prices, fx_rates=fx_rates)
+            return jsonify({"trade": trade, "portfolio": portfolio}), 201
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            connection.close()
+
+
+@app.route("/api/paper/reset", methods=["POST"])
+def api_paper_reset():
+    payload, error_response = _parse_local_json_request(
+        "계좌 초기화는 로컬 환경에서만 가능합니다.", allow_empty=True
+    )
+    if error_response:
+        return error_response
+    initial_cash = payload.get("initial_cash", paper_trading.DEFAULT_INITIAL_CASH)
+    with _paper_order_lock:
+        connection = get_connection()
+        try:
+            paper_trading.reset_account(connection, initial_cash=initial_cash)
+            fx_rates = _get_fx_rates_for({"USD"})
+            return jsonify(paper_trading.get_portfolio_summary(connection, {}, fx_rates=fx_rates))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            connection.close()
 
 
 # ---------------------------------------------------------------------------
