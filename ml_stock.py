@@ -46,7 +46,7 @@ from sklearn.preprocessing import StandardScaler
 from database import DB_PATH, connect_db
 from backtesting import compare_strategies
 from trading_dates import prediction_dates, completed_bars, forecast_validity, calendar_for, local_date
-from news_selection import COMPANIES, select_news
+from news_selection import COMPANIES, _company_aliases, select_news
 
 # ── TabPFN / HuggingFace 인증 자동 로드 ──────────────────────
 load_dotenv(Path(__file__).with_name(".env"))
@@ -271,8 +271,6 @@ class StockAIAgentV3:
             float(recent["High"].max()),
             float(df["USD_KRW"].iloc[-1]),
             float(df["SOX_Index"].iloc[-1]),
-            None,
-            None,
             min(predictions),
             max(predictions),
             predictions[0],
@@ -293,15 +291,15 @@ class StockAIAgentV3:
             cursor = conn.execute("""
                 INSERT INTO analysis_log (
                     timestamp, name, symbol, last_close, rsi, trend,
-                    support, resistance, usd_krw, sox, sentiment,
-                    sent_label, pred_low, pred_high,
+                    support, resistance, usd_krw, sox,
+                    pred_low, pred_high,
                     lstm_t1, lstm_t4, lstm_t7,
                     tabpfn_t1, tabpfn_t4, tabpfn_t7,
                     lstm_metrics_json, tabpfn_metrics_json, risk_score,
                     data_date, target_t1, target_t4, target_t7, timestamp_utc, news_sources_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, values)
             result["analysis_id"] = cursor.lastrowid
@@ -322,7 +320,7 @@ class StockAIAgentV3:
         print(f"📅 [{name}] 최신 확정 일봉: {df.index[-1].date()} | 수집 {len(df)}거래일")
         bt_ret, equity = self.backtest(df)
         sharpe, mdd    = self.calculate_performance_metrics(equity)
-        titles = self.get_news_titles(name)
+        titles = self.get_news_titles(name, symbol=symbol)
         news_articles = self.get_financial_news_articles(name, symbol)
         news_sources = [
             {"id": f"N{i}", **{key: article.get(key, "") for key in
@@ -334,6 +332,9 @@ class StockAIAgentV3:
                              "published": "", "url": "", "content_type": "제목"}
                             for i, title in enumerate(titles[:3], 1)]
         preds, model, last_seq, baseline_seq, lstm_metrics = self.predict_multi_step(df)
+        feature_importance = self.get_feature_importance(model, last_seq, baseline_seq)
+        if feature_importance:
+            lstm_metrics["feature_importance"] = feature_importance
         tabpfn_preds, tabpfn_metrics = self.predict_tabpfn(df)
         model_metrics = {"lstm": lstm_metrics}
         if tabpfn_metrics:
@@ -348,8 +349,8 @@ class StockAIAgentV3:
         for key, strategy in comparison["strategies"].items():
             strategy["double_cost_return_pct"] = higher_costs["strategies"][key]["return_pct"]
         comparison["data_date"] = str(df.index[-1].date())
-        for value in model_metrics.values():
-            value["strategy_backtest"] = comparison
+        # 중복 저장을 막기 위해 공통 OOS 전략 백테스트는 lstm_metrics 한 곳에만 보관합니다.
+        lstm_metrics["strategy_backtest"] = comparison
         print(f"📊 OOS 전략 비교 {comparison['start']} ~ {comparison['end']} (비용 차감)")
         print("   ℹ️ T+7 정답이 필요한 공통 OOS 표본 기준: 각 fold 경계와 최근 6거래일의 일부 신호가 제외됩니다.")
         for key, value in comparison["strategies"].items():
@@ -509,13 +510,11 @@ class StockAIAgentV3:
 
     # ── 뉴스 제목 수집 ────────────────────────
     @staticmethod
-    def _fetch_rss_entries(query: str):
+    def _fetch_rss_entries(query: str, korean: bool = False):
         """Google News RSS 검색 결과를 가져옵니다."""
         encoded_query = urllib.parse.quote(query)
-        url = (
-            "https://news.google.com/rss/search"
-            f"?q={encoded_query}&hl=en-US&gl=US&ceid=US:en"
-        )
+        locale = "hl=ko&gl=KR&ceid=KR:ko" if korean else "hl=en-US&gl=US&ceid=US:en"
+        url = f"https://news.google.com/rss/search?q={encoded_query}&{locale}"
         return feedparser.parse(url).entries
 
     @staticmethod
@@ -540,14 +539,84 @@ class StockAIAgentV3:
             return ""
         return cleaned if len(cleaned) >= 25 else ""
 
-    def get_news_titles(self, name: str):
+    def get_news_titles(self, name: str, symbol: str = None):
         """기사 본문을 얻지 못했을 때 LLM에 전달할 뉴스 제목을 수집합니다."""
-        company = COMPANIES.get(name, (name, ()))[0]
-        entries = self._fetch_rss_entries(f"{company} when:14d")
-        return [entry.title for entry, _, _ in select_news(entries, name, limit=3)]
+        is_korean = bool(symbol and symbol.upper().endswith((".KS", ".KQ")))
+        company = name if is_korean else _company_aliases(name, symbol)[0]
+        entries = self._fetch_rss_entries(f"{company} when:14d", korean=is_korean)
+        selected = select_news(entries, name, limit=3, symbol=symbol)
+        if not selected and is_korean:
+            en_query = _company_aliases(name, symbol)[0]
+            entries = self._fetch_rss_entries(f"{en_query} when:14d", korean=False)
+            selected = select_news(entries, name, limit=3, symbol=symbol)
+        return [entry.title for entry, _, _ in selected]
+
+    def _extract_article_record(self, entry, display_source, relevance_score, reasons):
+        """단일 RSS 엔트리에서 본문·요약과 메타데이터를 추출합니다."""
+        article_url = entry.link
+        body = ""
+        content_type = "제목"
+        if ARTICLE_EXTRACTION_AVAILABLE:
+            try:
+                decoded = gnewsdecoder(entry.link, interval=0.2)
+                if decoded.get("status"):
+                    article_url = decoded["decoded_url"]
+                    downloaded = trafilatura.fetch_url(article_url)
+                    if downloaded:
+                        body = trafilatura.extract(
+                            downloaded,
+                            include_comments=False,
+                            include_tables=False,
+                        ) or ""
+                        if len(body) >= 200:
+                            content_type = "본문"
+                        else:
+                            metadata = trafilatura.extract_metadata(downloaded)
+                            description = metadata.description if metadata else ""
+                            if description:
+                                body = description
+                                content_type = "기사 요약"
+                            else:
+                                body = ""
+            except Exception as exc:
+                print(f"      ⚠️ {display_source} 본문 수집 실패: {exc}")
+
+        if not body:
+            rss_summary = self._clean_rss_summary(entry)
+            if rss_summary:
+                body = rss_summary
+                content_type = "기사 요약"
+
+        body = " ".join(body.split())[:2500]
+        return {
+            "source": display_source,
+            "selection_reason": reasons,
+            "relevance_score": relevance_score,
+            "title": entry.title,
+            "published": getattr(entry, "published", ""),
+            "url": article_url,
+            "body": body,
+            "content_type": content_type,
+        }
 
     def get_financial_news_articles(self, name: str, symbol: str):
         """지정 금융 언론사별 최근 14일의 주가 관련 기사를 선별해 본문을 수집합니다."""
+        is_kr_stock = symbol.upper().endswith((".KS", ".KQ"))
+        articles = []
+        if is_kr_stock:
+            # 삼성전자 포함 국내 상장 종목은 한국어 Google News RSS에서 국내 기사를 우선 수집합니다.
+            kr_limit = 2 if name in COMPANIES else 4
+            entries = self._fetch_rss_entries(f"{name} 주가 OR 실적 OR 공시 when:14d", korean=True)
+            selected = select_news(entries, name, limit=kr_limit, symbol=symbol)
+            for entry, relevance_score, reasons in selected:
+                source_title = entry.get("source", {}).get("title", "국내 언론")
+                print(f"      📰 {source_title}: {entry.title} (선정: {', '.join(reasons)})")
+                articles.append(
+                    self._extract_article_record(entry, source_title, relevance_score, reasons)
+                )
+            if name not in COMPANIES:
+                return articles
+
         sources = {
             "Bloomberg": ("Bloomberg",),
             "Wall Street Journal": ("WSJ", "The Wall Street Journal", "Wall Street Journal"),
@@ -556,70 +625,26 @@ class StockAIAgentV3:
             "CNBC": ("CNBC",),
             "Yahoo Finance": ("Yahoo Finance",),
         }
-        company_query = COMPANIES.get(name, (symbol.split(".")[0], ()))[0]
-        articles = []
+        company_query = _company_aliases(name, symbol)[0]
+        en_limit = 2 if is_kr_stock else len(sources)
+        added_en = 0
 
         for display_source, accepted_names in sources.items():
+            if added_en >= en_limit:
+                break
             source_query = accepted_names[0]
             entries = self._fetch_rss_entries(
                 f'{company_query} source:"{source_query}" when:14d'
             )
-            selected = select_news(entries, name, accepted_names)
+            selected = select_news(entries, name, accepted_names, symbol=symbol)
             if not selected:
                 continue
             entry, relevance_score, reasons = selected[0]
             print(f"      📰 {display_source}: {entry.title} (선정: {', '.join(reasons)})")
-
-            article_url = entry.link
-            body = ""
-            content_type = "제목"
-            if ARTICLE_EXTRACTION_AVAILABLE:
-                try:
-                    decoded = gnewsdecoder(entry.link, interval=0.2)
-                    if decoded.get("status"):
-                        article_url = decoded["decoded_url"]
-                        downloaded = trafilatura.fetch_url(article_url)
-                        if downloaded:
-                            body = trafilatura.extract(
-                                downloaded,
-                                include_comments=False,
-                                include_tables=False,
-                            ) or ""
-                            if len(body) >= 200:
-                                content_type = "본문"
-                            else:
-                                metadata = trafilatura.extract_metadata(downloaded)
-                                description = (
-                                    metadata.description if metadata else ""
-                                )
-                                if description:
-                                    body = description
-                                    content_type = "기사 요약"
-                                else:
-                                    body = ""
-                except Exception as exc:
-                    print(f"      ⚠️ {display_source} 본문 수집 실패: {exc}")
-
-            if not body:
-                rss_summary = self._clean_rss_summary(entry)
-                if rss_summary:
-                    body = rss_summary
-                    content_type = "기사 요약"
-
-            # LLM 입력이 너무 커지지 않도록 기사당 본문 길이를 제한합니다.
-            body = " ".join(body.split())[:2500]
             articles.append(
-                {
-                    "source": display_source,
-                    "selection_reason": reasons,
-                    "relevance_score": relevance_score,
-                    "title": entry.title,
-                    "published": getattr(entry, "published", ""),
-                    "url": article_url,
-                    "body": body,
-                    "content_type": content_type,
-                }
+                self._extract_article_record(entry, display_source, relevance_score, reasons)
             )
+            added_en += 1
 
         return articles
 

@@ -397,6 +397,10 @@ class StockAIAgentV4(StockAIAgentV3):
                 predictions.append(f"{label} 예측가: {targets}")
             validation.append(self.format_validation_for_llm(label, data.get(metric_key)))
         prediction_info = "\n".join(predictions) + "\n\n모델 검증 결과:\n" + "\n".join(validation)
+        fi = (data.get("lstm_metrics") or {}).get("feature_importance")
+        if isinstance(fi, dict) and fi:
+            fi_text = ", ".join(f"{k} {float(v) * 100:.1f}%" for k, v in fi.items())
+            prediction_info += f"\n- LSTM T+1 피처 기여도(Integrated Gradients): {fi_text}"
         return current, prediction_info
 
     def _realized_t1_context(self, name):
@@ -506,12 +510,18 @@ class StockAIAgentV4(StockAIAgentV3):
         print(f"\n🔮 전체 기간 RSI 전략 (비용 미반영, ML OOS와 기간·조건 다름): 수익률 {data['bt_ret']:.2f}% | "
               f"Sharpe {data['sharpe']:.2f} | MDD {data['mdd']:.2f}%\n{'=' * 65}\n")
 
-    def run(self, name=None):
+    def run(self, name=None, symbol=None):
         """ML 분석 후 종목별 토론과 결과 출력을 진행합니다."""
-        if name is not None:
-            if name not in self.tickers:
+        if name is not None or symbol is not None:
+            resolved_symbol = (symbol or "").strip().upper()
+            if name and name in self.tickers:
+                resolved_symbol = resolved_symbol or self.tickers[name]
+                self.tickers = {name: resolved_symbol}
+            elif resolved_symbol:
+                display_name = (name or resolved_symbol).strip()
+                self.tickers = {display_name: resolved_symbol}
+            else:
                 raise ValueError(f"지원하지 않는 분석 종목: {name}")
-            self.tickers = {name: self.tickers[name]}
         print(f"🧠 LLM 분석: {self.simulator.analysis_mode} "
               f"({self.simulator.nvidia_model if self.simulator.analysis_mode == 'professional' else self.simulator.expert_model})")
         print("📅 예측 목표일은 종목별 마지막 확정 일봉과 거래소 달력을 사용합니다.")
@@ -539,6 +549,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="종목별 LLM 분석")
     parser.add_argument("--mode", choices=("simple", "professional"))
     parser.add_argument("--name", help="분석할 종목명; 생략하면 등록된 종목 전체")
+    parser.add_argument("--symbol", help="직접 분석할 티커 심볼 (예: 000660.KS, AAPL)")
     args = parser.parse_args()
     if args.mode:
         os.environ["LLM_ANALYSIS_MODE"] = args.mode
@@ -548,6 +559,6 @@ if __name__ == "__main__":
             parser.error("1 또는 2를 입력하세요.")
         os.environ["LLM_ANALYSIS_MODE"] = "professional" if choice == "2" else "simple"
     agent = StockAIAgentV4()
-    agent.run(args.name)
+    agent.run(args.name, symbol=args.symbol)
     from cleanup_history import maintain_history
     maintain_history(agent.db_path)

@@ -3,9 +3,20 @@ from functools import lru_cache
 import pandas as pd
 import pandas_market_calendars as mcal
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def calendar_for(symbol):
-    return mcal.get_calendar('XKRX' if symbol.endswith(('.KS','.KQ')) else 'NASDAQ')
+    symbol = str(symbol or "").upper()
+    if symbol.endswith(('.KS', '.KQ')):
+        return mcal.get_calendar('XKRX')
+    if symbol.endswith('.T'):
+        return mcal.get_calendar('JPX')
+    if symbol.endswith('.HK'):
+        return mcal.get_calendar('HKEX')
+    if symbol.endswith('.L'):
+        return mcal.get_calendar('LSE')
+    if symbol.endswith('.TO'):
+        return mcal.get_calendar('TSX')
+    return mcal.get_calendar('NASDAQ')
 
 def local_date(value, calendar):
     value=pd.Timestamp(value)

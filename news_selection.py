@@ -20,10 +20,42 @@ TOPICS = {
 }
 
 
-def select_news(entries, name, accepted_sources=None, limit=1, now=None):
+def _company_aliases(name, symbol=None):
+    """등록되지 않은 검색 종목도 회사명·티커 별칭을 자동 생성합니다."""
+    if name in COMPANIES:
+        return COMPANIES[name]
+    aliases = []
+    if name:
+        cleaned = str(name).strip()
+        aliases.append(cleaned.lower())
+        # 영문 법인 접미사 제거(예: 'Apple Inc.' -> 'apple')
+        short = re.sub(
+            r'\b(inc\.?|corp\.?|corporation|co\.?|ltd\.?|llc|plc|holdings?|group|limited)\b',
+            '',
+            cleaned,
+            flags=re.I,
+        ).strip(' ,.-')
+        if short and len(short) >= 2 and short.lower() not in aliases:
+            aliases.append(short.lower())
+    if symbol:
+        base_ticker = str(symbol).split('.')[0].strip().lower()
+        if base_ticker and not base_ticker.isdigit() and len(base_ticker) >= 2 and base_ticker not in aliases:
+            aliases.append(base_ticker)
+    query = aliases[0] if aliases else str(name or symbol or '')
+    if name and not re.search(r'[가-힣]', str(name)):
+        query = re.sub(
+            r'\b(inc\.?|corp\.?|corporation|co\.?|ltd\.?|llc|plc|limited)\b',
+            '',
+            str(name),
+            flags=re.I,
+        ).strip(' ,.-') or str(name)
+    return query, tuple(aliases)
+
+
+def select_news(entries, name, accepted_sources=None, limit=1, now=None, symbol=None):
     """Require company mention, dated recent news, and an impact-related topic."""
     now = now or datetime.now(timezone.utc)
-    aliases = COMPANIES.get(name, (name, (name.lower(),)))[1]
+    aliases = _company_aliases(name, symbol)[1]
     ranked = []
     for entry in entries:
         source = entry.get('source', {}).get('title', '')
@@ -31,7 +63,11 @@ def select_news(entries, name, accepted_sources=None, limit=1, now=None):
             continue
         title = entry.get('title', '')
         text = unescape(re.sub(r'<[^>]+>', ' ', title + ' ' + entry.get('summary', ''))).lower()
-        if not any(re.search(r'(?<!\w)' + re.escape(alias) + r'(?!\w)', text) for alias in aliases):
+        if not any(
+            (alias in text) if re.search(r'[가-힣]', alias)
+            else re.search(r'(?<!\w)' + re.escape(alias) + r'(?!\w)', text)
+            for alias in aliases
+        ):
             continue
         # Avoid other Samsung subsidiaries being mistaken for Samsung Electronics.
         if name == '삼성전자' and re.search(r'samsung (sdi|biologics|heavy|life|fire|c&t)', text) and 'samsung electronics' not in text:
