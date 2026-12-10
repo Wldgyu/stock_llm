@@ -1265,3 +1265,249 @@ button {
 .t1-history-table th,.t1-history-table td { padding:10px;border-bottom:1px solid #334155;text-align:left; }
 
 .live-macd-panel { position:relative;height:240px;min-width:0;padding:28px 12px 10px;background:rgba(8,13,26,.35);border-radius:12px; }
+
+/* ── 상단 모의투자 바로가기 ── */
+.nav-pill-btn {
+  padding: 6px 12px;
+  border: 1px solid rgba(0, 212, 255, 0.35);
+  border-radius: 999px;
+  background: rgba(0, 212, 255, 0.1);
+  color: var(--cyan);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.nav-pill-btn:hover { background: rgba(0, 212, 255, 0.2); transform: translateY(-1px); }
+
+/* ── 메인 모의투자 대시보드 & 종목 상세 주문창 ── */
+.paper-dashboard-section,
+.paper-trade-section {
+  margin-bottom: 24px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(145deg, rgba(110, 86, 255, 0.06), rgba(0, 212, 255, 0.04));
+}
+.paper-trade-section { margin-bottom: 0; }
+
+.paper-dashboard-header,
+.paper-trade-header,
+.prediction-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.paper-dashboard-title { font-size: 16px; font-weight: 700; }
+.paper-sub-note { display: block; color: var(--text-secondary); font-size: 11px; margin-top: 2px; }
+.paper-header-actions { display: flex; gap: 8px; }
+
+.paper-action-btn,
+.paper-open-btn,
+.paper-quick-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.paper-action-btn:hover,
+.paper-open-btn:hover,
+.paper-quick-btn:hover {
+  border-color: var(--cyan);
+  color: var(--text-primary);
+  background: var(--bg-card-hover);
+}
+.paper-action-btn.danger:hover { border-color: var(--red); color: var(--red); }
+.paper-quick-btn.sell-quick { border-color: rgba(255, 77, 109, 0.35); color: #ff8ca1; }
+.paper-quick-btn.sell-quick:hover { border-color: var(--red); color: #fff; background: rgba(255, 77, 109, 0.16); }
+
+/* ── 메인 종목 그리드 상단 보기 전환(관심 종목 / 보유주식) ── */
+.stocks-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.stocks-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.stocks-filter-btn:hover {
+  border-color: var(--cyan);
+  color: var(--text-primary);
+}
+.stocks-filter-btn.active {
+  border-color: var(--purple);
+  background: rgba(110, 86, 255, 0.22);
+  color: #fff;
+}
+.filter-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  font: 600 11px "JetBrains Mono", monospace;
+}
+
+.paper-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.paper-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: rgba(15, 22, 40, 0.72);
+}
+.paper-stat-value { font: 700 18px "JetBrains Mono", monospace; }
+.paper-empty-note { color: var(--text-secondary); font-size: 12px; padding: 8px 2px; }
+.paper-trades-wrap { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+
+.paper-holding-badge {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(15, 22, 40, 0.78);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.paper-order-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.paper-qty-label { font-size: 12px; color: var(--text-secondary); }
+.paper-qty-input {
+  width: 110px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(8, 13, 26, 0.85);
+  color: var(--text-primary);
+  font: 600 14px "JetBrains Mono", monospace;
+}
+.paper-quick-btns { display: flex; gap: 5px; }
+.paper-estimate {
+  color: var(--text-secondary);
+  font: 500 12px "JetBrains Mono", monospace;
+  margin-right: auto;
+}
+.paper-submit-btns { display: flex; gap: 8px; }
+.paper-buy-btn,
+.paper-sell-btn {
+  min-width: 84px;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 9px;
+  color: #080d1a;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.paper-buy-btn { background: var(--green); }
+.paper-sell-btn { background: var(--red); color: #fff; }
+.paper-buy-btn:hover, .paper-sell-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.paper-buy-btn:disabled, .paper-sell-btn:disabled { opacity: 0.5; cursor: wait; }
+.paper-order-status { margin-top: 10px; font-size: 12px; color: var(--cyan); min-height: 18px; }
+
+/* ── 상세 페이지 탭 · XAI · OOS 매매 차트 ── */
+.detail-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.detail-tab {
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.detail-tab:hover { border-color: var(--purple); color: var(--text-primary); }
+.detail-tab.active {
+  border-color: var(--purple);
+  background: rgba(110, 86, 255, 0.22);
+  color: #fff;
+}
+
+.xai-contribution-box {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(0, 212, 255, 0.28);
+  border-radius: 10px;
+  background: rgba(0, 212, 255, 0.05);
+}
+.xai-header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.xai-header span { color: var(--text-secondary); font-size: 11px; }
+.xai-bars { display: flex; flex-direction: column; gap: 8px; }
+.xai-bar-row {
+  display: grid;
+  grid-template-columns: 180px 1fr 56px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.xai-bar-label { color: var(--text-secondary); }
+.xai-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.xai-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--purple), var(--cyan));
+}
+.xai-bar-pct { text-align: right; font: 600 12px "JetBrains Mono", monospace; color: var(--cyan); }
+
+.shared-backtest-card { margin-top: 10px; }
+.oos-embedded-container { display: flex; flex-direction: column; gap: 14px; }
+.oos-summary-line { font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+.oos-summary-line b { color: var(--text-primary); font-family: "JetBrains Mono", monospace; }
+.oos-legend-note { font-size: 11px; color: var(--text-muted); margin-bottom: 10px; }
+.oos-canvas-wrap { position: relative; height: 320px; width: 100%; margin-bottom: 10px; }
+.oos-trades-details summary { cursor: pointer; font-size: 12px; color: var(--cyan); margin: 6px 0; }
+.horizon-label { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+.horizon-label select {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+@media (max-width: 760px) {
+  .paper-summary-grid { grid-template-columns: repeat(2, 1fr); }
+  .xai-bar-row { grid-template-columns: 120px 1fr 48px; }
+}

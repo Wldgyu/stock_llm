@@ -19,6 +19,7 @@
         </span>
       </button>
       <div class="navbar-status">
+        <button class="nav-pill-btn" id="open-portfolio-button" type="button">💼 모의투자</button>
         <span class="status-dot" id="status-dot"></span>
         <span id="status-text">서버 연결 확인 중...</span>
         <span class="server-time" id="server-time">--:--:--</span>
@@ -50,6 +51,29 @@
         <div class="stock-search-status" id="stock-search-status"></div>
         <div class="stock-search-results" id="stock-search-results" hidden></div>
       </section>
+      <section class="paper-dashboard-section" id="paper-dashboard-section" aria-labelledby="paper-dashboard-title">
+        <div class="paper-dashboard-header">
+          <div>
+            <h2 class="paper-dashboard-title" id="paper-dashboard-title">🎮 모의투자 포트폴리오 (가상 시드머니)</h2>
+            <span class="paper-sub-note" id="paper-fx-note">원화 기준 실시간 평가 · 수수료 0.10% 반영</span>
+          </div>
+          <div class="paper-header-actions">
+            <button class="paper-action-btn" id="paper-toggle-history-btn" type="button">거래 내역 보기</button>
+            <button class="paper-action-btn danger" id="paper-reset-btn" type="button">계좌 초기화</button>
+          </div>
+        </div>
+        <div class="paper-summary-grid" id="paper-summary-grid"></div>
+        <div class="paper-positions-wrap" id="paper-positions-wrap"></div>
+        <div class="paper-trades-wrap" id="paper-trades-wrap" hidden></div>
+      </section>
+      <div class="stocks-filter-bar" id="stocks-filter-bar" role="tablist" aria-label="종목 목록 보기 전환">
+        <button class="stocks-filter-btn active" id="filter-watchlist-btn" type="button" role="tab" data-view="watchlist">
+          관심 종목 <span class="filter-count" id="filter-watchlist-count">6</span>
+        </button>
+        <button class="stocks-filter-btn" id="filter-holdings-btn" type="button" role="tab" data-view="holdings">
+          💼 보유주식 <span class="filter-count" id="filter-holdings-count">0</span>
+        </button>
+      </div>
       <div class="stocks-grid" id="stocks-grid" aria-live="polite"></div>
     </main>
 
@@ -122,18 +146,61 @@
           </div>
         </section>
 
+        <section class="paper-trade-section" id="paper-trade-section" aria-labelledby="paper-trade-title">
+          <div class="paper-trade-header">
+            <div>
+              <h3 class="chart-title" id="paper-trade-title">🎮 모의투자 주문 (가상 시드머니)</h3>
+              <span class="paper-sub-note" id="paper-trade-balance">가상 현금 불러오는 중...</span>
+            </div>
+            <span class="paper-holding-badge" id="paper-trade-holding">보유 0주</span>
+          </div>
+          <div class="paper-order-controls">
+            <label class="paper-qty-label" for="paper-order-qty">수량 (주)</label>
+            <input class="paper-qty-input" id="paper-order-qty" type="number" min="0.01" step="1" value="1">
+            <div class="paper-quick-btns">
+              <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="10">현금 10%</button>
+              <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="25">현금 25%</button>
+              <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="50">현금 50%</button>
+              <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="100">최대 매수</button>
+              <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="50">보유 50%</button>
+              <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="100">전량 매도</button>
+            </div>
+            <span class="paper-estimate" id="paper-order-estimate">예상 금액 —</span>
+            <div class="paper-submit-btns">
+              <button class="paper-buy-btn" id="paper-buy-btn" type="button">매수</button>
+              <button class="paper-sell-btn" id="paper-sell-btn" type="button">매도</button>
+            </div>
+          </div>
+          <p class="paper-order-status" id="paper-order-status" role="status" aria-live="polite"></p>
+        </section>
+
         <section class="prediction-section" id="prediction-section" aria-labelledby="prediction-title">
-          <h3 class="prediction-title" id="prediction-title">AI 모델 가격 예측</h3>
+          <div class="prediction-header-row">
+            <h3 class="prediction-title" id="prediction-title">AI 모델 가격 예측 및 검증</h3>
+            <div class="detail-tabs" id="prediction-tabs" role="tablist">
+              <button class="detail-tab active" type="button" role="tab" data-tab="overview">예측 · XAI · 검증</button>
+              <button class="detail-tab" type="button" role="tab" data-tab="oos-chart">OOS 매매 차트</button>
+              <button class="detail-tab" type="button" role="tab" data-tab="realized">실제 종가 비교</button>
+            </div>
+          </div>
           <p class="prediction-context" id="prediction-context"></p>
-          <div class="model-prediction-details" id="model-prediction-details"></div>
-          <label>실제 종가 비교 기간 <select id="forecast-horizon"><option value="1">T+1</option><option value="4">T+4</option><option value="7">T+7</option></select></label>
-          <div id="t1-realized-results" aria-live="polite"></div>
-          <div class="model-validation-results" id="model-validation-results"></div>
+          <div class="tab-panel active" id="tab-overview">
+            <div class="model-prediction-details" id="model-prediction-details"></div>
+            <div class="xai-contribution-box" id="xai-contribution-box" hidden></div>
+            <div class="model-validation-results" id="model-validation-results"></div>
+          </div>
+          <div class="tab-panel" id="tab-oos-chart" hidden>
+            <div class="oos-embedded-container" id="oos-embedded-charts"></div>
+          </div>
+          <div class="tab-panel" id="tab-realized" hidden>
+            <label class="horizon-label">실제 종가 비교 기간 <select id="forecast-horizon"><option value="1">T+1</option><option value="4">T+4</option><option value="7">T+7</option></select></label>
+            <div id="t1-realized-results" aria-live="polite"></div>
+          </div>
         </section>
       </div>
     </main>
 
-    <aside class="ai-panel" id="ai-panel" aria-hidden="true">
+    <aside class="ai-panel" id="ai-panel" aria-hidden="true" inert>
       <div class="ai-panel-inner">
         <div class="ai-panel-header">
           <div class="ai-panel-title">🤖 AI 페르소나 분석 — <span id="ai-stock-name"></span></div>
@@ -153,6 +220,7 @@
     </aside>
   </div>
 
+  <script src="t1_report.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

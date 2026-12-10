@@ -48,7 +48,7 @@ def generate_reports(db_path, output, name=None):
         path=output/filename; path.write_text(page,encoding='utf-8')
         links.append(f'<li><a href="{filename}">{title} · 분석 {row["id"]}</a></li>')
         print(f"리포트: {path}")
-        if any(not m.get('strategy_backtest',{}).get('close_prices') for m in models.values()):
+        if models and not any(m.get('strategy_backtest', {}).get('close_prices') for m in models.values()):
             print('  안내: 기존 기록에 실제 종가 배열이 없어 가격 차트 일부가 표시되지 않습니다. 새 ML 실행부터 저장됩니다.')
     index=output/'index.html'
     index.write_text('<!doctype html><meta charset="utf-8"><title>T+1 리포트 목록</title><h1>T+1 리포트</h1><ul>'+''.join(links)+'</ul>'+('해당 분석이 없습니다.' if not links else ''),encoding='utf-8')
