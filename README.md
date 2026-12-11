@@ -12,7 +12,9 @@
 
 ## 설치
 
-Python 3.12와 Conda 기준입니다. 프로젝트 폴더에서 실행합니다.
+Python 3.12(또는 3.13)와 Conda 기준입니다. 프로젝트 폴더에서 실행합니다.
+
+### 기본 설치 (CPU)
 
 ```powershell
 conda create -n stock_ai_312 python=3.12 -y
@@ -20,13 +22,35 @@ conda activate stock_ai_312
 python -m pip install -r requirements.txt
 ```
 
-현재 `requirements.txt`는 Git에서 제외되어 있습니다. 해당 파일이 없다면 다음 명령으로 설치합니다.
+### GPU 가속 설치 (NVIDIA CUDA)
+
+NVIDIA GPU를 사용하려면 **CUDA용 PyTorch를 먼저 설치한 뒤** 나머지 패키지를 설치합니다. (RTX 50 시리즈 등은 `cu128` 사용, GPU/드라이버에 맞춰 PyTorch 공식 CUDA 인덱스를 선택하세요.)
 
 ```powershell
-python -m pip install Flask feedparser googlenewsdecoder huggingface-hub matplotlib numpy pandas pandas-ta python-dotenv requests scikit-learn tabpfn torch trafilatura transformers yfinance pandas-market-calendars
+conda create -n stock_ai_312 python=3.13 -y
+conda activate stock_ai_312
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements.txt
 ```
 
-CUDA를 지원하는 PyTorch 환경에서는 GPU를 자동 사용하며, 그 외에는 CPU를 사용합니다.
+CUDA 인식 확인:
+
+```powershell
+python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+```
+
+> **참고 (패키지 호환)**: `tabpfn 10.x` 사용 시 `scikit-learn 1.10+`와 충돌(`is_pandas_df` ImportError)이 발생하면 아래 명령으로 호환 버전을 설치하세요.
+> ```powershell
+> python -m pip install "scikit-learn<1.10"
+> ```
+
+현재 `requirements.txt`는 Git에서 제외되어 있습니다. 해당 파일이 없다면 다음 명령으로 설치합니다(CUDA 환경에서는 위에서 CUDA용 `torch`를 먼저 설치한 뒤 아래 목록에서 `torch`를 빼고 실행하세요).
+
+```powershell
+python -m pip install Flask feedparser googlenewsdecoder huggingface-hub matplotlib numpy pandas pandas-ta-classic python-dotenv requests "scikit-learn<1.10" tabpfn torch trafilatura transformers yfinance pandas-market-calendars
+```
+
+CUDA를 지원하는 PyTorch 환경에서는 LSTM·TabPFN이 GPU를 자동 사용하며, 그 외에는 CPU를 사용합니다.
 
 ## 설정
 

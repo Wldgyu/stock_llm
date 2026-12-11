@@ -546,6 +546,10 @@ class StockAIAgentV4(StockAIAgentV3):
 # 단독 실행
 
 if __name__ == "__main__":
+    import sys
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="종목별 LLM 분석")
     parser.add_argument("--mode", choices=("simple", "professional"))
     parser.add_argument("--name", help="분석할 종목명; 생략하면 등록된 종목 전체")

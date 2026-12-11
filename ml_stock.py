@@ -25,7 +25,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
+try:
+    import pandas_ta_classic as ta
+except ImportError:
+    import pandas_ta as ta
 import yfinance as yf
 import feedparser
 
@@ -1440,11 +1443,13 @@ class StockAIAgentV3:
             interp = baseline + alphas.view(-1, 1, 1) * (inp - baseline)  # (n_steps, seq, feat)
             interp = interp.requires_grad_(True)
 
-            # T+1 예측(출력 인덱스 0)의 합으로 스칼라 생성
-            outputs = model(interp)[:, 0]  # (n_steps,)
+            # CUDA(cuDNN)에서는 eval() 상태의 LSTM 역전파가 제한되므로 IG 계산 중에만 cuDNN을 비활성화합니다.
+            with torch.backends.cudnn.flags(enabled=False):
+                # T+1 예측(출력 인덱스 0)의 합으로 스칼라 생성
+                outputs = model(interp)[:, 0]  # (n_steps,)
 
-            # IG = (inp - baseline) * mean_gradient  → (seq_len, n_feat)
-            grads = torch.autograd.grad(outputs.sum(), interp)[0]
+                # IG = (inp - baseline) * mean_gradient  → (seq_len, n_feat)
+                grads = torch.autograd.grad(outputs.sum(), interp)[0]
             mean_grads = grads.mean(dim=0)  # (seq_len, n_feat)
             ig = (inp.squeeze(0) - baseline.squeeze(0)) * mean_grads  # (seq_len, n_feat)
 
@@ -1614,6 +1619,10 @@ class StockAIAgentV3:
 # 단독 실행
 # ──────────────────────────────────────────────
 if __name__ == "__main__":
+    import sys
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     agent = StockAIAgentV3()
     agent.run()
     from cleanup_history import maintain_history

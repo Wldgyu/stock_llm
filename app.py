@@ -769,19 +769,23 @@ def _run_analysis_job(name, symbol, mode):
     """별도 Python 프로세스에서 한 종목을 분석하고 진행 상황을 보관합니다."""
     global _analysis_job
     command = [
-        sys.executable, "-B", "-u", os.path.join(BASE_DIR, "llm_stock.py"),
+        sys.executable, "-X", "utf8", "-B", "-u", os.path.join(BASE_DIR, "llm_stock.py"),
         "--mode", mode, "--name", name, "--symbol", symbol,
     ]
+    child_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
         with subprocess.Popen(
-            command, cwd=BASE_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            command, cwd=BASE_DIR, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as process:
             for line in process.stdout:
                 message = line.strip()
                 if message:
-                    print(f"[분석 작업] {message}")
+                    try:
+                        print(f"[분석 작업] {message}")
+                    except UnicodeEncodeError:
+                        print(f"[분석 작업] {message.encode('ascii', 'ignore').decode('ascii')}")
                     with _analysis_job_lock:
                         if not message.startswith("Traceback"):
                             _analysis_job["message"] = message[:200]
@@ -1150,6 +1154,9 @@ def api_live_stream():
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     start_price_poller()
     print("=" * 60)
     print("  Stock AI 통합 대시보드")
