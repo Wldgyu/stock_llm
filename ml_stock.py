@@ -15,6 +15,7 @@ from datetime import datetime, time as clock_time, timedelta, timezone
 from html import unescape
 from zoneinfo import ZoneInfo
 
+import gc
 import warnings
 import traceback
 import urllib.parse
@@ -105,6 +106,26 @@ except ImportError:
 warnings.filterwarnings('ignore')
 
 
+def release_cuda_memory(tag: str = ""):
+    """Python GC 및 PyTorch CUDA 캐시를 회수해 유휴 VRAM을 OS에 즉시 반환합니다."""
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+        if tag:
+            allocated_mb = torch.cuda.memory_allocated() / (1024 ** 2)
+            reserved_mb = torch.cuda.memory_reserved() / (1024 ** 2)
+            print(f"      🧹 CUDA VRAM 해제 ({tag}): 할당 {allocated_mb:.0f}MB / 예약 {reserved_mb:.0f}MB")
+
+
 
 # ──────────────────────────────────────────────
 # 공통 유틸: 다음 거래일 계산
@@ -164,9 +185,10 @@ class StockAIAgentV3:
     # 기본 학습 범위와 LSTM 크기를 한곳에서 조정합니다.
     HISTORY_PERIOD = "3y"
     LSTM_SEQUENCE_LENGTH = 30
-    LSTM_HIDDEN_SIZE = 32
+    LSTM_HIDDEN_SIZE = 48
     LSTM_NUM_LAYERS = 1
     LSTM_MAX_EPOCHS = 100
+    LSTM_MC_SAMPLES = 30
     WALK_FORWARD_FOLDS = 3
 
     def __init__(self):
@@ -239,6 +261,7 @@ class StockAIAgentV3:
                 "tabpfn_t7": "REAL",
                 "lstm_metrics_json": "TEXT",
                 "tabpfn_metrics_json": "TEXT",
+                "fundamentals_json": "TEXT",
             }
             for column, column_type in new_columns.items():
                 if column not in columns:
@@ -289,6 +312,8 @@ class StockAIAgentV3:
             result["data_date"], result["target_t1"], result["target_t4"], result["target_t7"],
             saved_at.isoformat(),
             json.dumps(result.get("news_sources", []), ensure_ascii=False),
+            json.dumps(result.get("fundamentals"), ensure_ascii=False)
+            if result.get("fundamentals") is not None else None,
         )
         with closing(connect_db(self.db_path)) as conn, conn:
             cursor = conn.execute("""
@@ -299,16 +324,18 @@ class StockAIAgentV3:
                     lstm_t1, lstm_t4, lstm_t7,
                     tabpfn_t1, tabpfn_t4, tabpfn_t7,
                     lstm_metrics_json, tabpfn_metrics_json, risk_score,
-                    data_date, target_t1, target_t4, target_t7, timestamp_utc, news_sources_json
+                    data_date, target_t1, target_t4, target_t7, timestamp_utc, news_sources_json,
+                    fundamentals_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, values)
             result["analysis_id"] = cursor.lastrowid
 
     def _analyze_stock(self, name: str, symbol: str):
         """단일 종목의 모든 ML 계산을 한 번 수행하고 저장합니다."""
+        print(f"[STEP 1/7] [{name}] 주가·거시 데이터 수집 중...")
         df = self.fetch_data(symbol)
         if df is None or len(df) < 30:
             print(f"⚠️ {name}: 데이터 부족, 건너뜁니다.")
@@ -319,10 +346,13 @@ class StockAIAgentV3:
         if not valid:
             raise ValueError(f'예측 학습 중단: {reason}')
 
-        df["RSI"] = ta.rsi(df["Close"], length=14)
+        df = self._enrich_technical_features(df)
         print(f"📅 [{name}] 최신 확정 일봉: {df.index[-1].date()} | 수집 {len(df)}거래일")
         bt_ret, equity = self.backtest(df)
         sharpe, mdd    = self.calculate_performance_metrics(equity)
+
+        print(f"[STEP 2/7] [{name}] 뉴스·기업 펀더멘털 수집 중...")
+        fundamentals = self.fetch_fundamentals(symbol, reference_date=dates["data_date"])
         titles = self.get_news_titles(name, symbol=symbol)
         news_articles = self.get_financial_news_articles(name, symbol)
         news_sources = [
@@ -334,10 +364,24 @@ class StockAIAgentV3:
             news_sources = [{"id": f"N{i}", "title": title, "source": "미확인",
                              "published": "", "url": "", "content_type": "제목"}
                             for i, title in enumerate(titles[:3], 1)]
+
+        print(f"[STEP 3/7] [{name}] LSTM 학습·검증 및 XAI 분석 중...")
         preds, model, last_seq, baseline_seq, lstm_metrics = self.predict_multi_step(df)
-        feature_importance = self.get_feature_importance(model, last_seq, baseline_seq)
-        if feature_importance:
-            lstm_metrics["feature_importance"] = feature_importance
+        lstm_feature_names = lstm_metrics.get("feature_names")
+        lstm_xai = self.get_lstm_xai(
+            model, last_seq, baseline_seq, feature_names=lstm_feature_names
+        )
+        if lstm_xai.get("feature_importance"):
+            lstm_metrics["feature_importance"] = lstm_xai["feature_importance"]
+        if lstm_xai.get("temporal_importance"):
+            lstm_metrics["temporal_importance"] = lstm_xai["temporal_importance"]
+        if lstm_xai.get("top_lags"):
+            lstm_metrics["top_lags"] = lstm_xai["top_lags"]
+        # LSTM 예측과 XAI가 끝났으므로 TabPFN 진입 전 GPU 모델·텐서를 즉시 해제합니다.
+        del model, last_seq, baseline_seq
+        release_cuda_memory("LSTM 완료")
+
+        print(f"[STEP 4/7] [{name}] TabPFN 학습·검증 및 XAI 분석 중...")
         tabpfn_preds, tabpfn_metrics = self.predict_tabpfn(df)
         model_metrics = {"lstm": lstm_metrics}
         if tabpfn_metrics:
@@ -369,13 +413,14 @@ class StockAIAgentV3:
             "titles": titles,
             "news_articles": news_articles,
             "news_sources": news_sources,
+            "fundamentals": fundamentals,
             "preds": preds,
             "tabpfn_preds": tabpfn_preds,
             "lstm_metrics": lstm_metrics,
             "tabpfn_metrics": tabpfn_metrics,
-            "model": model,
-            "l_seq": last_seq,
-            "baseline_seq": baseline_seq,
+            "model": None,
+            "l_seq": None,
+            "baseline_seq": None,
         }
         valid, reason = forecast_validity(result['data_date'], result['target_t1'], symbol)
         if not valid:
@@ -435,13 +480,24 @@ class StockAIAgentV3:
         macro_rules = {
             "USD_KRW": ("America/New_York", clock_time(17, 0)),
             "SOX_Index": ("America/New_York", clock_time(16, 0)),
+            "MARKET_INDEX": (
+                ("Asia/Seoul", clock_time(15, 30))
+                if str(stock_symbol).upper().endswith((".KS", ".KQ"))
+                else ("America/New_York", clock_time(16, 0))
+            ),
+            "VIX": ("America/New_York", clock_time(16, 0)),
+            "US10Y": ("America/New_York", clock_time(16, 0)),
         }
         macro_timezone, macro_close = macro_rules[macro_name]
 
         stock_times = cls._session_close_times_utc(stock_df.index, stock_symbol)
-        macro_times = (cls._session_close_times_utc(macro_series.index, 'NVDA')
-                       if macro_name == 'SOX_Index' else
-                       cls._close_times_utc(macro_series.index, macro_timezone, macro_close))
+        if macro_name in ("SOX_Index", "VIX"):
+            macro_times = cls._session_close_times_utc(macro_series.index, 'NVDA')
+        elif macro_name == "MARKET_INDEX":
+            cal_symbol = '005930.KS' if str(stock_symbol).upper().endswith((".KS", ".KQ")) else 'NVDA'
+            macro_times = cls._session_close_times_utc(macro_series.index, cal_symbol)
+        else:
+            macro_times = cls._close_times_utc(macro_series.index, macro_timezone, macro_close)
         left = pd.DataFrame({
             "_stock_row": np.arange(len(stock_df)),
             "_confirmed_at": stock_times,
@@ -472,7 +528,7 @@ class StockAIAgentV3:
         return pd.Series(values, index=stock_df.index, name=macro_name)
 
     def fetch_data(self, symbol: str):
-        """yfinance로 3년치 일봉 + 환율(KRW=X) + SOX 지수를 다운로드합니다."""
+        """yfinance로 3년치 일봉 + 환율·SOX + 종목 시장별 거시지표(KOSPI/S&P500·VIX·미국채10년)를 수집합니다."""
         df = yf.download(
             symbol,
             period=self.HISTORY_PERIOD,
@@ -490,7 +546,8 @@ class StockAIAgentV3:
         if df.empty:
             return None
 
-        # 매크로 데이터 병합
+        is_kr = symbol.upper().endswith((".KS", ".KQ"))
+        # 핵심 매크로 데이터 병합 (필수)
         macros = {"USD_KRW": "KRW=X", "SOX_Index": "^SOX"}
         for col_name, m_sym in macros.items():
             m_data = yf.download(
@@ -507,9 +564,162 @@ class StockAIAgentV3:
                 df, m_data, symbol, col_name
             )
 
+        # 시장 성격별 확장 매크로 병합 (실패 시 기존 핵심 피처로 계속 진행)
+        optional_macros = {
+            "MARKET_INDEX": "^KS11" if is_kr else "^GSPC",
+            "VIX": "^VIX",
+            "US10Y": "^TNX",
+        }
+        for col_name, m_sym in optional_macros.items():
+            try:
+                raw_m = yf.download(
+                    m_sym,
+                    period=self.HISTORY_PERIOD,
+                    interval="1d",
+                    auto_adjust=True,
+                    progress=False,
+                )
+                if raw_m is None or raw_m.empty:
+                    continue
+                m_close = raw_m["Close"]
+                if isinstance(m_close, pd.DataFrame):
+                    m_close = m_close.iloc[:, 0]
+                merged_series = self._merge_confirmed_macro(df, m_close, symbol, col_name)
+                if merged_series.notna().sum() >= 30:
+                    df[col_name] = merged_series
+            except Exception as exc:
+                print(f"      ⚠️ 확장 거시지표({col_name}/{m_sym}) 수집 생략: {exc}")
+
         # 과거 값으로만 채워 미래 데이터가 과거 행에 들어가는 누수를 막습니다.
         df = df.ffill().dropna()
+        df.attrs["symbol"] = symbol
+        df.attrs["market_index_label"] = "KOSPI" if is_kr else "S&P500"
         return df
+
+    @staticmethod
+    def _enrich_technical_features(df: pd.DataFrame) -> pd.DataFrame:
+        """누수 없는 과거 기준 기술적 지표를 DataFrame에 추가합니다."""
+        out = df.copy()
+        close = out["Close"].astype(float)
+        out["RSI"] = ta.rsi(close, length=14)
+        out["EMA20"] = ta.ema(close, length=20)
+        out["EMA60"] = ta.ema(close, length=60)
+        fast = close.ewm(span=12, adjust=False, min_periods=12).mean()
+        slow = close.ewm(span=26, adjust=False, min_periods=26).mean()
+        out["MACD"] = fast - slow
+        out["MACD_SIGNAL"] = out["MACD"].ewm(span=9, adjust=False, min_periods=9).mean()
+        out["MACD_OSC"] = out["MACD"] - out["MACD_SIGNAL"]
+        out["MACD_OSC_PCT"] = out["MACD_OSC"] / close.replace(0, np.nan)
+        if {"High", "Low"}.issubset(out.columns):
+            high = out["High"].astype(float)
+            low = out["Low"].astype(float)
+            prev_close = close.shift(1)
+            tr = pd.concat(
+                [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr14 = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+            out["ATR_PCT"] = atr14 / close.replace(0, np.nan)
+        else:
+            out["ATR_PCT"] = close.pct_change().rolling(14).std()
+        return out
+
+    @staticmethod
+    def fetch_fundamentals(symbol: str, reference_date: str = None) -> dict:
+        """yfinance에서 기업 펀더멘털(PER·PBR·시총·52주 위치)과 다음 실적발표일(D-Day)을 수집합니다."""
+        def _safe_float(val):
+            try:
+                num = float(val)
+                return num if np.isfinite(num) else None
+            except (TypeError, ValueError):
+                return None
+
+        result = {
+            "symbol": symbol,
+            "sector": None,
+            "industry": None,
+            "market_cap": None,
+            "trailing_pe": None,
+            "forward_pe": None,
+            "price_to_book": None,
+            "dividend_yield_pct": None,
+            "fifty_two_week_high": None,
+            "fifty_two_week_low": None,
+            "fifty_two_week_pos_pct": None,
+            "analyst_target_mean": None,
+            "recommendation_key": None,
+            "next_earnings_date": None,
+            "earnings_d_day": None,
+        }
+        try:
+            ticker = yf.Ticker(symbol)
+            info = {}
+            try:
+                info = ticker.info or {}
+            except Exception:
+                info = {}
+            if isinstance(info, dict):
+                result["sector"] = info.get("sector") or None
+                result["industry"] = info.get("industry") or None
+                result["market_cap"] = _safe_float(info.get("marketCap"))
+                result["trailing_pe"] = _safe_float(info.get("trailingPE"))
+                result["forward_pe"] = _safe_float(info.get("forwardPE"))
+                result["price_to_book"] = _safe_float(info.get("priceToBook"))
+                div = _safe_float(info.get("dividendYield"))
+                if div is not None:
+                    # yfinance 버전에 따라 0.025(비율) 또는 2.5(%)로 반환되므로 보정합니다.
+                    result["dividend_yield_pct"] = round(div * 100.0 if div < 0.25 else div, 2)
+                high52 = _safe_float(info.get("fiftyTwoWeekHigh"))
+                low52 = _safe_float(info.get("fiftyTwoWeekLow"))
+                cur_price = _safe_float(
+                    info.get("currentPrice")
+                    or info.get("regularMarketPrice")
+                    or info.get("previousClose")
+                )
+                result["fifty_two_week_high"] = high52
+                result["fifty_two_week_low"] = low52
+                if high52 is not None and low52 is not None and cur_price is not None and high52 > low52:
+                    result["fifty_two_week_pos_pct"] = round(
+                        (cur_price - low52) / (high52 - low52) * 100.0, 1
+                    )
+                result["analyst_target_mean"] = _safe_float(info.get("targetMeanPrice"))
+                rec = info.get("recommendationKey")
+                result["recommendation_key"] = str(rec) if rec else None
+
+            # 다음 실적발표일(Earnings Date) 추출
+            next_date = None
+            try:
+                cal = ticker.calendar
+                raw_dates = []
+                if isinstance(cal, dict):
+                    ed = cal.get("Earnings Date")
+                    raw_dates = ed if isinstance(ed, (list, tuple)) else ([ed] if ed else [])
+                elif isinstance(cal, pd.DataFrame) and "Earnings Date" in cal.index:
+                    raw_dates = list(cal.loc["Earnings Date"].values)
+                ref_dt = (
+                    datetime.strptime(reference_date, "%Y-%m-%d").date()
+                    if reference_date
+                    else datetime.now(ZoneInfo("Asia/Seoul")).date()
+                )
+                parsed_dates = []
+                for item in raw_dates:
+                    if item is None:
+                        continue
+                    try:
+                        d = pd.Timestamp(item).date()
+                        parsed_dates.append(d)
+                    except Exception:
+                        continue
+                upcoming = sorted(d for d in parsed_dates if (d - ref_dt).days >= -3)
+                if upcoming:
+                    next_date = upcoming[0]
+                    result["next_earnings_date"] = next_date.isoformat()
+                    result["earnings_d_day"] = int((next_date - ref_dt).days)
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"      ⚠️ [{symbol}] 펀더멘털/실적일 수집 실패: {exc}")
+        return result
 
     # ── 뉴스 제목 수집 ────────────────────────
     @staticmethod
@@ -648,6 +858,54 @@ class StockAIAgentV3:
                 self._extract_article_record(entry, display_source, relevance_score, reasons)
             )
             added_en += 1
+
+        # 비반도체·검색 종목 등에서 Google News 기사가 부족할 때 yfinance 내장 뉴스를 보조 소스로 활용합니다.
+        if len(articles) < 2:
+            try:
+                yf_news = yf.Ticker(symbol).news or []
+                seen_titles = {re.sub(r"\W+", "", a.get("title", "").lower()) for a in articles}
+                for item in yf_news:
+                    if len(articles) >= 4:
+                        break
+                    content = item.get("content") if isinstance(item.get("content"), dict) else item
+                    title = str(content.get("title") or "").strip()
+                    if not title:
+                        continue
+                    norm_key = re.sub(r"\W+", "", title.lower())
+                    if norm_key in seen_titles:
+                        continue
+                    summary = str(content.get("summary") or content.get("description") or "").strip()
+                    pub = str(content.get("pubDate") or "")
+                    if not pub and item.get("providerPublishTime"):
+                        try:
+                            pub = datetime.fromtimestamp(
+                                float(item["providerPublishTime"]), tz=timezone.utc
+                            ).strftime("%a, %d %b %Y %H:%M:%S GMT")
+                        except Exception:
+                            pub = ""
+                    provider = content.get("provider")
+                    source_name = (
+                        provider.get("displayName") if isinstance(provider, dict)
+                        else str(item.get("publisher") or "Yahoo Finance")
+                    ) or "Yahoo Finance"
+                    canon = content.get("canonicalUrl") or content.get("clickThroughUrl") or {}
+                    url = (
+                        canon.get("url") if isinstance(canon, dict)
+                        else str(item.get("link") or "")
+                    )
+                    seen_titles.add(norm_key)
+                    articles.append({
+                        "source": source_name,
+                        "selection_reason": ["yfinance 보조 뉴스"],
+                        "relevance_score": 1,
+                        "title": title,
+                        "published": pub,
+                        "url": url,
+                        "body": " ".join(summary.split())[:2500] if len(summary) >= 25 else "",
+                        "content_type": "기사 요약" if len(summary) >= 25 else "제목",
+                    })
+            except Exception as exc:
+                print(f"      ⚠️ yfinance 보조 뉴스 수집 생략: {exc}")
 
         return articles
 
@@ -1043,9 +1301,70 @@ class StockAIAgentV3:
         return model, best_epoch
 
     @staticmethod
-    def _build_lstm_dataset(data: np.ndarray, seq_len: int):
+    def _normalize_typed_sequence_windows(
+        data: np.ndarray, seq_len: int, norm_types: list
+    ) -> np.ndarray:
+        """피처 성격별 스케일 불변 윈도우 정규화를 적용합니다."""
+        windows = np.lib.stride_tricks.sliding_window_view(
+            data, window_shape=seq_len, axis=0
+        ).transpose(0, 2, 1).astype(np.float64, copy=True)
+        for col_idx, norm_type in enumerate(norm_types):
+            col = windows[:, :, col_idx]
+            if norm_type == "anchor_rel":
+                anchor = np.where(np.abs(col[:, -1:]) < 1e-8, 1e-8, col[:, -1:])
+                windows[:, :, col_idx] = (col / anchor) - 1.0
+            elif norm_type == "mean_rel":
+                mean_abs = np.mean(np.abs(col), axis=1, keepdims=True)
+                mean_abs = np.where(mean_abs < 1e-8, 1e-8, mean_abs)
+                windows[:, :, col_idx] = np.clip((col / mean_abs) - 1.0, -5.0, 5.0)
+            elif norm_type == "rsi":
+                windows[:, :, col_idx] = (col - 50.0) / 100.0
+            elif norm_type == "raw_scale":
+                windows[:, :, col_idx] = np.clip(col, -1.0, 1.0)
+        return windows.astype(np.float32)
+
+    @classmethod
+    def _lstm_feature_specs(cls, df: pd.DataFrame):
+        """종목 데이터에서 LSTM 입력 피처 컬럼·정규화 유형·표시 이름을 구성합니다."""
+        work = df.copy()
+        if "RSI" not in work.columns or "ATR_PCT" not in work.columns or "MACD_OSC_PCT" not in work.columns:
+            work = cls._enrich_technical_features(work)
+        mkt_label = df.attrs.get("market_index_label") or (
+            "KOSPI" if str(df.attrs.get("symbol", "")).upper().endswith((".KS", ".KQ")) else "S&P500"
+        )
+        candidates = [
+            ("Close", "anchor_rel", "Price"),
+            ("USD_KRW", "anchor_rel", "USD_KRW"),
+            ("SOX_Index", "anchor_rel", "SOX Index"),
+            ("MARKET_INDEX", "anchor_rel", mkt_label),
+            ("VIX", "anchor_rel", "VIX"),
+            ("Volume", "mean_rel", "Volume"),
+            ("RSI", "rsi", "RSI"),
+            ("ATR_PCT", "raw_scale", "Volatility(ATR)"),
+            ("MACD_OSC_PCT", "raw_scale", "MACD"),
+        ]
+        cols, norm_types, names = [], [], []
+        for col, ntype, label in candidates:
+            if col not in work.columns:
+                continue
+            series = pd.to_numeric(work[col], errors="coerce")
+            # 거래량이 전부 0인 지수/종목이나 유효 표본이 부족한 선택 컬럼은 제외합니다.
+            if col != "Close" and (series.notna().sum() < max(60, int(len(work) * 0.7)) or (series.abs().sum() < 1e-8)):
+                continue
+            work[col] = series
+            cols.append(col)
+            norm_types.append(ntype)
+            names.append(label)
+        cleaned = work[cols].replace([np.inf, -np.inf], np.nan).dropna()
+        return cleaned, cols, norm_types, names
+
+    @staticmethod
+    def _build_lstm_dataset(data: np.ndarray, seq_len: int, norm_types: list = None):
         """전체 시계열에서 윈도우별 상대 변화율 입력과 기준가 대비 미래 수익률 타겟을 구성합니다."""
-        all_windows = StockAIAgentV3._normalize_sequence_windows(data, seq_len)
+        if norm_types is None:
+            all_windows = StockAIAgentV3._normalize_sequence_windows(data, seq_len)
+        else:
+            all_windows = StockAIAgentV3._normalize_typed_sequence_windows(data, seq_len, norm_types)
         close_prices = data[:, 0].astype(np.float64)
         sample_count = len(data) - seq_len - 6
         if sample_count <= 0:
@@ -1081,6 +1400,7 @@ class StockAIAgentV3:
         eval_windows: np.ndarray = None,
         max_epochs: int = None,
         seed: int = 42,
+        return_target_scaler: bool = False,
     ):
         """학습 구간 기준으로만 피처와 수익률 타겟을 표준화해 LSTM을 학습하고 예측 수익률을 복원합니다."""
         n_feat = X_windows.shape[-1]
@@ -1113,18 +1433,63 @@ class StockAIAgentV3:
             with torch.no_grad():
                 pred_scaled = model(eval_tensor).cpu().numpy()
             pred_returns = target_scaler.inverse_transform(pred_scaled)
+        if return_target_scaler:
+            return model, best_epoch, pred_returns, X_train_t, eval_tensor, target_scaler
         return model, best_epoch, pred_returns, X_train_t, eval_tensor
+
+    @classmethod
+    def _predict_lstm_mc_dropout(
+        cls,
+        model: nn.Module,
+        eval_tensor: torch.Tensor,
+        target_scaler: StandardScaler,
+        last_close: float,
+        n_samples: int = 30,
+        seed: int = 777,
+    ) -> dict:
+        """추론 시 Dropout만 활성화해 MC Dropout 기반 T+1/T+4/T+7 10%~90% 예측 구간을 산출합니다."""
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        model.eval()
+        for module in model.modules():
+            if isinstance(module, nn.Dropout):
+                module.train()
+        samples_scaled = []
+        try:
+            with torch.no_grad():
+                for _ in range(max(5, int(n_samples))):
+                    samples_scaled.append(model(eval_tensor).cpu().numpy()[0])
+        finally:
+            model.eval()
+        arr_scaled = np.asarray(samples_scaled, dtype=np.float64)
+        arr_returns = target_scaler.inverse_transform(arr_scaled)
+        arr_prices = cls._returns_to_prices(last_close, arr_returns)
+        intervals = {}
+        for idx, horizon in enumerate(("T+1", "T+4", "T+7")):
+            col = arr_prices[:, idx]
+            p10, p50, p90 = np.percentile(col, [10, 50, 90])
+            intervals[horizon] = {
+                "low": float(p10),
+                "mid": float(p50),
+                "high": float(p90),
+                "std": float(np.std(col)),
+                "method": "mc_dropout",
+                "samples": int(len(col)),
+            }
+        return intervals
 
     # ── LSTM 예측 ─────────────────────────────
     def predict_multi_step(self, df: pd.DataFrame):
         """
         시간순 3-fold walk-forward로 LSTM의 T+1, T+4, T+7을 검증합니다.
-        윈도우 끝점 대비 상대 변화율 피처와 기준 종가 대비 누적 수익률 타겟을 학습해
-        주가 레벨 이동(Non-stationarity)에 따른 평균 회귀 왜곡을 방지합니다.
+        종목 시장·기술지표 확장 피처의 스케일 불변 윈도우와 누적 수익률 타겟을 학습하고,
+        최종 예측 시 MC Dropout으로 10%~90% 신뢰구간을 함께 산출합니다.
         """
-        data = df[['Close', 'USD_KRW', 'SOX_Index']].values.astype(np.float32)
+        feat_df, _, norm_types, feature_names = self._lstm_feature_specs(df)
+        data = feat_df.to_numpy(dtype=np.float32)
         seq_len = self.LSTM_SEQUENCE_LENGTH
-        dataset = self._build_lstm_dataset(data, seq_len)
+        dataset = self._build_lstm_dataset(data, seq_len, norm_types=norm_types)
         X_windows = dataset["X_windows"]
         y_returns = dataset["y_returns"]
         y_prices = dataset["y_prices"]
@@ -1187,7 +1552,7 @@ class StockAIAgentV3:
             test_true = y_prices[test_idx]
             test_pred = self._returns_to_prices(base_closes[test_idx], test_pred_returns)
             naive_pred = naive_prices[test_idx]
-            test_dates = [str(df.index[idx].date()) for idx in target_first[test_idx]]
+            test_dates = [str(feat_df.index[idx].date()) for idx in target_first[test_idx]]
             oos_predictions.update(zip(test_dates, map(float, test_pred[:, 0])))
 
             fold_results.append(
@@ -1226,6 +1591,7 @@ class StockAIAgentV3:
             all_val_pred=all_val_pred,
             best_epoch=best_epoch,
         )
+        metrics["feature_names"] = feature_names
 
         # 실제 미래 예측은 최신 정보까지 활용하되 최근 15% 검증 구간으로 조기 종료를 함께 적용합니다.
         all_indices = np.arange(len(X_windows))
@@ -1245,18 +1611,27 @@ class StockAIAgentV3:
             final_epochs = best_epoch
 
         latest_window = dataset["latest_window"][None, ...]
-        final_model, _, final_pred_returns, X_all, last_seq = self._fit_and_predict_lstm_split(
+        final_model, _, final_pred_returns, X_all, last_seq, target_scaler = self._fit_and_predict_lstm_split(
             X_windows,
             y_returns,
             train_idx=all_indices,
             eval_windows=latest_window,
             max_epochs=final_epochs,
             seed=201,
+            return_target_scaler=True,
         )
         last_close = float(data[-1, 0])
         final_preds = self._returns_to_prices(last_close, final_pred_returns[0]).astype(float).tolist()
+        try:
+            metrics["prediction_intervals"] = self._predict_lstm_mc_dropout(
+                final_model, last_seq, target_scaler, last_close,
+                n_samples=self.LSTM_MC_SAMPLES,
+            )
+        except Exception as exc:
+            print(f"      ⚠️ LSTM MC Dropout 신뢰구간 계산 생략: {exc}")
         # Integrated Gradients 배경(baseline): 학습에 사용된 시퀀스들의 평균
         baseline_seq = X_all.mean(dim=0, keepdim=True).detach()
+        del X_all
         return final_preds, final_model, last_seq, baseline_seq, metrics
 
     # ── TabPFN 예측 ───────────────────────────
@@ -1265,9 +1640,78 @@ class StockAIAgentV3:
         predictions = []
         for target in targets.T:
             regressor = TabPFNRegressor()
-            regressor.fit(features, target)
-            predictions.append(regressor.predict(inputs))
+            try:
+                regressor.fit(features, target)
+                predictions.append(regressor.predict(inputs))
+            finally:
+                del regressor
+                release_cuda_memory()
         return np.column_stack(predictions)
+
+    @staticmethod
+    def _tabpfn_predict_distribution(
+        features, targets, inputs, return_regressors=False, keep_t1_only=False
+    ):
+        """TabPFN으로 평균 예측과 10%·50%·90% 분위수 예측 구간을 한 번에 산출하고 즉시 VRAM을 회수합니다."""
+        means, q10s, q50s, q90s, regressors = [], [], [], [], []
+        has_quantiles = True
+        for idx, target in enumerate(targets.T):
+            regressor = TabPFNRegressor()
+            keep_this = return_regressors and (not keep_t1_only or idx == 0)
+            try:
+                regressor.fit(features, target)
+                if keep_this:
+                    regressors.append(regressor)
+                used_main = False
+                try:
+                    out = regressor.predict(inputs, output_type="main", quantiles=[0.1, 0.5, 0.9])
+                    if isinstance(out, dict) and "mean" in out and "quantiles" in out:
+                        mean_arr = np.asarray(out["mean"], dtype=np.float64).reshape(-1)
+                        q_list = out["quantiles"]
+                        if isinstance(q_list, list) and len(q_list) == 3:
+                            q10 = np.asarray(q_list[0], dtype=np.float64).reshape(-1)
+                            q50 = np.asarray(q_list[1], dtype=np.float64).reshape(-1)
+                            q90 = np.asarray(q_list[2], dtype=np.float64).reshape(-1)
+                        else:
+                            q_arr = np.asarray(q_list, dtype=np.float64)
+                            if q_arr.ndim == 2 and q_arr.shape[0] == 3:
+                                q10, q50, q90 = q_arr[0], q_arr[1], q_arr[2]
+                            elif q_arr.ndim == 2 and q_arr.shape[1] == 3:
+                                q10, q50, q90 = q_arr[:, 0], q_arr[:, 1], q_arr[:, 2]
+                            else:
+                                has_quantiles = False
+                                q10 = q50 = q90 = mean_arr
+                        means.append(mean_arr)
+                        q10s.append(q10)
+                        q50s.append(q50)
+                        q90s.append(q90)
+                        used_main = True
+                except TypeError:
+                    pass
+                if not used_main:
+                    has_quantiles = False
+                    pred = np.asarray(regressor.predict(inputs), dtype=np.float64).reshape(-1)
+                    means.append(pred)
+                    q10s.append(pred)
+                    q50s.append(pred)
+                    q90s.append(pred)
+            finally:
+                if not keep_this:
+                    del regressor
+                    release_cuda_memory()
+
+        mean_mat = np.column_stack(means)
+        quantiles = (
+            {
+                "q10": np.column_stack(q10s),
+                "q50": np.column_stack(q50s),
+                "q90": np.column_stack(q90s),
+            }
+            if has_quantiles else None
+        )
+        if return_regressors:
+            return mean_mat, quantiles, regressors
+        return mean_mat, quantiles
 
     @staticmethod
     def _normalize_tabpfn_window(window: np.ndarray) -> np.ndarray:
@@ -1290,37 +1734,188 @@ class StockAIAgentV3:
         norm[:, 5] = norm[:, 5] / vol_mean - 1.0
         return norm.flatten().astype(np.float32)
 
+    @classmethod
+    def _build_tabpfn_feature_frame(cls, df: pd.DataFrame):
+        """TabPFN에 최적화된 스케일 불변 요약 테이블 피처와 의미별 피처 그룹을 생성합니다."""
+        work = cls._enrich_technical_features(df)
+        close = work["Close"].astype(float)
+        safe_close = close.replace(0, np.nan)
+        feats = pd.DataFrame(index=work.index)
+
+        # 1) 단기 모멘텀 (1~5일)
+        feats["ret_1d"] = close.pct_change(1)
+        feats["ret_3d"] = close.pct_change(3)
+        feats["ret_5d"] = close.pct_change(5)
+        if "Open" in work.columns:
+            open_s = work["Open"].astype(float).replace(0, np.nan)
+            feats["oc_ret"] = close / open_s - 1.0
+
+        # 2) 중기 추세 (10~60일·이동평균 이격)
+        feats["ret_10d"] = close.pct_change(10)
+        feats["ret_20d"] = close.pct_change(20)
+        feats["ret_60d"] = close.pct_change(60)
+        feats["ema20_gap"] = close / work["EMA20"].replace(0, np.nan) - 1.0
+        feats["ema60_gap"] = close / work["EMA60"].replace(0, np.nan) - 1.0
+        feats["ma_trend"] = work["EMA20"] / work["EMA60"].replace(0, np.nan) - 1.0
+
+        # 3) 변동성·낙폭·볼린저 위치
+        feats["atr_pct"] = work["ATR_PCT"]
+        feats["vol20_std"] = close.pct_change().rolling(20).std()
+        roll_high20 = close.rolling(20).max().replace(0, np.nan)
+        roll_low20 = close.rolling(20).min()
+        feats["high20_dd"] = close / roll_high20 - 1.0
+        ma20 = close.rolling(20).mean()
+        std20 = close.rolling(20).std()
+        bb_span = (4.0 * std20).replace(0, np.nan)
+        feats["bb_pos"] = (close - (ma20 - 2.0 * std20)) / bb_span
+        if {"High", "Low"}.issubset(work.columns):
+            feats["hl_range_pct"] = (work["High"].astype(float) - work["Low"].astype(float)) / safe_close
+        else:
+            span20 = (roll_high20 - roll_low20).replace(0, np.nan)
+            feats["hl_range_pct"] = (close - roll_low20) / span20
+
+        # 4) 기술지표 (RSI·MACD)
+        feats["rsi_norm"] = (work["RSI"] - 50.0) / 100.0
+        feats["rsi_chg5"] = (work["RSI"] - work["RSI"].shift(5)) / 100.0
+        feats["macd_osc_pct"] = work["MACD_OSC_PCT"]
+
+        # 5) 거래량
+        if "Volume" in work.columns and work["Volume"].astype(float).abs().sum() > 0:
+            vol = work["Volume"].astype(float)
+            vol5 = vol.rolling(5).mean()
+            vol20 = vol.rolling(20).mean().replace(0, np.nan)
+            feats["vol_ratio_5_20"] = np.log1p(np.clip((vol5 / vol20).fillna(1.0), 0.0, 20.0))
+            feats["vol_spike"] = np.clip((vol / vol20) - 1.0, -1.0, 10.0)
+
+        # 6) 환율 & 반도체 지수
+        if "USD_KRW" in work.columns:
+            fx = work["USD_KRW"].astype(float)
+            feats["fx_ret_5d"] = fx.pct_change(5)
+            feats["fx_ret_20d"] = fx.pct_change(20)
+        if "SOX_Index" in work.columns:
+            sox = work["SOX_Index"].astype(float)
+            feats["sox_ret_5d"] = sox.pct_change(5)
+            feats["sox_ret_20d"] = sox.pct_change(20)
+
+        # 7) 시장·거시 (KOSPI/S&P500, VIX, 미국채 10년)
+        if "MARKET_INDEX" in work.columns:
+            mkt = work["MARKET_INDEX"].astype(float)
+            feats["mkt_ret_5d"] = mkt.pct_change(5)
+            feats["mkt_ret_20d"] = mkt.pct_change(20)
+            feats["rel_strength_20d"] = feats["ret_20d"] - feats["mkt_ret_20d"]
+        if "VIX" in work.columns:
+            vix = work["VIX"].astype(float)
+            feats["vix_level"] = vix / 100.0
+            feats["vix_ret_5d"] = vix.pct_change(5)
+        if "US10Y" in work.columns:
+            us10y = work["US10Y"].astype(float)
+            feats["us10y_chg_5d"] = us10y.diff(5) / 10.0
+
+        # 8) 요일 (순환 인코딩)
+        if isinstance(work.index, pd.DatetimeIndex):
+            dow = work.index.day_of_week.astype(float)
+            feats["dow_sin"] = np.sin(2.0 * np.pi * dow / 5.0)
+            feats["dow_cos"] = np.cos(2.0 * np.pi * dow / 5.0)
+
+        feats = feats.replace([np.inf, -np.inf], np.nan)
+        valid_mask = feats.notna().all(axis=1)
+        feats = feats.loc[valid_mask]
+        closes = close.loc[valid_mask]
+
+        group_defs = {
+            "단기 모멘텀(1~5일)": ["ret_1d", "ret_3d", "ret_5d", "oc_ret"],
+            "중기 추세(10~60일·이평)": ["ret_10d", "ret_20d", "ret_60d", "ema20_gap", "ema60_gap", "ma_trend"],
+            "변동성·낙폭(ATR·BB)": ["atr_pct", "vol20_std", "high20_dd", "bb_pos", "hl_range_pct"],
+            "기술지표(RSI·MACD)": ["rsi_norm", "rsi_chg5", "macd_osc_pct"],
+            "거래량": ["vol_ratio_5_20", "vol_spike"],
+            "환율(USD/KRW)": ["fx_ret_5d", "fx_ret_20d"],
+            "반도체(SOX)": ["sox_ret_5d", "sox_ret_20d"],
+            "시장·거시(지수·VIX·금리)": ["mkt_ret_5d", "mkt_ret_20d", "rel_strength_20d", "vix_level", "vix_ret_5d", "us10y_chg_5d"],
+            "요일(캘린더)": ["dow_sin", "dow_cos"],
+        }
+        cols = list(feats.columns)
+        feature_groups = {
+            label: [cols.index(c) for c in members if c in cols]
+            for label, members in group_defs.items()
+        }
+        feature_groups = {k: v for k, v in feature_groups.items() if v}
+        return feats, closes, feature_groups
+
+    @staticmethod
+    def _tabpfn_group_permutation_importance(
+        regressor_t1,
+        X_val: np.ndarray,
+        y_val_t1: np.ndarray,
+        feature_groups: dict,
+        n_repeats: int = 2,
+        seed: int = 42,
+    ) -> dict:
+        """마지막 OOS 구간에서 피처 그룹별 Permutation Importance(민감도)를 산출합니다."""
+        if regressor_t1 is None or len(X_val) < 5 or not feature_groups:
+            return {}
+        try:
+            base_pred = np.asarray(regressor_t1.predict(X_val), dtype=np.float64).reshape(-1)
+            base_mae = float(np.mean(np.abs(base_pred - y_val_t1)))
+            rng = np.random.default_rng(seed)
+            group_names = list(feature_groups.keys())
+            blocks = []
+            for name in group_names:
+                col_indices = feature_groups[name]
+                for _ in range(n_repeats):
+                    perm_X = X_val.copy()
+                    perm_rows = rng.permutation(len(X_val))
+                    perm_X[:, col_indices] = perm_X[perm_rows][:, col_indices]
+                    blocks.append(perm_X)
+            all_perm_X = np.vstack(blocks)
+            all_perm_pred = np.asarray(regressor_t1.predict(all_perm_X), dtype=np.float64).reshape(-1)
+            n = len(X_val)
+            mae_deltas, pred_shifts = {}, {}
+            cursor = 0
+            for name in group_names:
+                deltas, shifts = [], []
+                for _ in range(n_repeats):
+                    chunk = all_perm_pred[cursor:cursor + n]
+                    cursor += n
+                    deltas.append(max(0.0, float(np.mean(np.abs(chunk - y_val_t1))) - base_mae))
+                    shifts.append(float(np.mean(np.abs(chunk - base_pred))))
+                mae_deltas[name] = float(np.mean(deltas))
+                pred_shifts[name] = float(np.mean(shifts))
+
+            total_delta = sum(mae_deltas.values())
+            raw_scores = mae_deltas if total_delta > 1e-12 else pred_shifts
+            total = sum(raw_scores.values())
+            if total <= 1e-12:
+                return {}
+            return {k: round(v / total, 4) for k, v in raw_scores.items()}
+        except Exception as exc:
+            print(f"      ⚠️ TabPFN Permutation Importance 계산 생략: {exc}")
+            return {}
+
     def predict_tabpfn(self, df: pd.DataFrame):
         """
         시간순 3-fold walk-forward로 TabPFN의 성능을 검증합니다.
-        윈도우 내 상대 변화율 피처와 기준 종가 대비 수익률 타겟을 학습한 뒤 가격으로 환산하여
-        직전 종가를 유지하는 naive baseline과 비교합니다.
+        요약 테이블 피처와 기준 종가 대비 수익률 타겟을 학습하고,
+        분위수 예측(10%·50%·90%)과 그룹 Permutation Importance XAI를 함께 산출합니다.
         """
         if not TABPFN_AVAILABLE:
             return None, None
 
         try:
             _ensure_model_auth()
-            # ── 피처 준비 ──────────────────────
-            tdf = df.copy()
-            tdf['EMA20'] = ta.ema(tdf['Close'], length=20)
-            if 'RSI' not in tdf.columns:
-                tdf['RSI'] = ta.rsi(tdf['Close'], length=14)
-            feat_cols = ['Close', 'USD_KRW', 'SOX_Index', 'RSI', 'EMA20', 'Volume']
-            tdf = tdf[feat_cols].dropna()
+            feat_df, close_series, feature_groups = self._build_tabpfn_feature_frame(df)
+            if len(feat_df) < 60:
+                raise ValueError("TabPFN 요약 피처 표본이 부족합니다.")
 
-            look_back = 10   # 과거 N일을 피처로 사용
-            feat_values = tdf[feat_cols].to_numpy(dtype=np.float64)
-            close_values = tdf['Close'].to_numpy(dtype=np.float64)
+            feat_values = feat_df.to_numpy(dtype=np.float32)
+            close_values = close_series.to_numpy(dtype=np.float64)
 
             all_X, all_y_prices, all_y_returns = [], [], []
             target_first_indices, target_last_indices = [], []
             all_naive = []
 
-            # 과거 10일 상대 변화율 피처를 입력으로, 기준 종가 대비 미래 수익률을 타겟으로 구성합니다.
-            for i in range(look_back, len(tdf) - 6):
-                window = self._normalize_tabpfn_window(feat_values[i - look_back:i])
-                all_X.append(window)
+            # 행 i-1의 요약 피처(t 시점 마감 확정 정보)로 T+1(i), T+4(i+3), T+7(i+6) 수익률을 예측합니다.
+            for i in range(1, len(feat_df) - 6):
+                all_X.append(feat_values[i - 1])
                 all_y_prices.append(self._horizon_targets(close_values, i))
                 all_y_returns.append(self._horizon_returns(close_values, i - 1, i))
                 target_first_indices.append(i)
@@ -1338,11 +1933,12 @@ class StockAIAgentV3:
             # TabPFN 권장 한도보다 많으면 각 fold의 최신 학습 샘플을 사용합니다.
             max_samples = 1000
             fold_boundaries = self._walk_forward_boundaries(
-                len(tdf), self.WALK_FORWARD_FOLDS
+                len(feat_df), self.WALK_FORWARD_FOLDS
             )
             fold_results = []
             all_test_true, all_test_pred, all_naive_pred = [], [], []
             oos_predictions = {}
+            last_fold_xai_bundle = None
 
             for fold_number, (test_start, test_end) in enumerate(
                 fold_boundaries, 1
@@ -1362,13 +1958,22 @@ class StockAIAgentV3:
                 y_train_returns = all_y_returns[train_indices]
                 X_test = all_X[test_indices]
                 y_test_prices = all_y_prices[test_indices]
+                y_test_returns = all_y_returns[test_indices]
                 naive_pred = all_naive[test_indices]
 
-                predicted_returns = self._tabpfn_predict(X_train, y_train_returns, X_test)
+                is_last_fold = fold_number == len(fold_boundaries)
+                if is_last_fold:
+                    predicted_returns, _, fold_regs = self._tabpfn_predict_distribution(
+                        X_train, y_train_returns, X_test, return_regressors=True, keep_t1_only=True
+                    )
+                    last_fold_xai_bundle = (fold_regs[0], X_test, y_test_returns[:, 0])
+                    del fold_regs
+                else:
+                    predicted_returns = self._tabpfn_predict(X_train, y_train_returns, X_test)
                 test_predictions = self._returns_to_prices(naive_pred, predicted_returns)
 
                 oos_predictions.update({
-                    str(tdf.index[target_first_indices[idx]].date()): float(pred)
+                    str(feat_df.index[target_first_indices[idx]].date()): float(pred)
                     for idx, pred in zip(test_indices, test_predictions[:, 0])
                 })
                 fold_results.append(
@@ -1398,76 +2003,140 @@ class StockAIAgentV3:
                 oos_predictions=oos_predictions,
             )
             metrics["return_target_test"] = metrics["test"]
+            metrics["feature_count"] = int(feat_values.shape[1])
 
-            # 최종 예측 모델은 검증이 끝난 뒤 전체 과거 데이터를 사용합니다.
-            latest_window = self._normalize_tabpfn_window(
-                feat_values[-look_back:]
-            ).reshape(1, -1)
+            if last_fold_xai_bundle is not None:
+                reg_t1, X_val_t1, y_val_t1 = last_fold_xai_bundle
+                tabpfn_fi = self._tabpfn_group_permutation_importance(
+                    reg_t1, X_val_t1, y_val_t1, feature_groups
+                )
+                if tabpfn_fi:
+                    metrics["feature_importance"] = tabpfn_fi
+                # 최종 예측 학습 전에 XAI용 TabPFN 모델과 VRAM을 즉시 비웁니다.
+                del reg_t1, X_val_t1, y_val_t1, last_fold_xai_bundle
+                release_cuda_memory("TabPFN XAI 완료")
+
+            # 최종 예측 모델은 검증이 끝난 뒤 전체 과거 데이터를 사용해 평균 + 분위수(10%/50%/90%)를 산출합니다.
+            latest_row = feat_values[-1:].reshape(1, -1)
             X_arr = all_X[-max_samples:]
             y_arr = all_y_returns[-max_samples:]
-            final_returns = self._tabpfn_predict(X_arr, y_arr, latest_window)[0]
+            final_returns_mat, final_quantiles = self._tabpfn_predict_distribution(
+                X_arr, y_arr, latest_row
+            )
+            final_returns = final_returns_mat[0]
             last_close = float(close_values[-1])
             final_predictions = self._returns_to_prices(last_close, final_returns).astype(float).tolist()
+
+            if final_quantiles is not None:
+                p10 = self._returns_to_prices(last_close, final_quantiles["q10"][0])
+                p50 = self._returns_to_prices(last_close, final_quantiles["q50"][0])
+                p90 = self._returns_to_prices(last_close, final_quantiles["q90"][0])
+                metrics["prediction_intervals"] = {
+                    horizon: {
+                        "low": float(min(p10[idx], p50[idx], p90[idx])),
+                        "mid": float(p50[idx]),
+                        "high": float(max(p10[idx], p50[idx], p90[idx])),
+                        "method": "tabpfn_quantiles",
+                    }
+                    for idx, horizon in enumerate(("T+1", "T+4", "T+7"))
+                }
 
             return final_predictions, metrics
 
         except Exception as e:
             print(f"      ⚠️ TabPFN 예측 실패: {e}")
             return None, None
+        finally:
+            release_cuda_memory("TabPFN 완료")
 
-    # ── 피처 기여도 (Integrated Gradients) ──
-    def get_feature_importance(
+    # ── 피처·시점 기여도 (Integrated Gradients) ──
+    def _compute_integrated_gradients(
         self, model, last_seq, baseline_seq=None
+    ):
+        """T+1 예측에 대한 (seq_len, n_feat) Integrated Gradients 텐서를 반환합니다."""
+        model.eval()
+        inp = last_seq.clone().float()
+        if baseline_seq is None:
+            baseline = torch.zeros_like(inp)
+        else:
+            baseline = baseline_seq.clone().float().to(inp.device)
+
+        n_steps = 50
+        alphas = torch.linspace(0.0, 1.0, n_steps, device=inp.device)
+        interp = baseline + alphas.view(-1, 1, 1) * (inp - baseline)
+        interp = interp.requires_grad_(True)
+
+        # CUDA(cuDNN)에서는 eval() 상태의 LSTM 역전파가 제한되므로 IG 계산 중에만 cuDNN을 비활성화합니다.
+        with torch.backends.cudnn.flags(enabled=False):
+            outputs = model(interp)[:, 0]
+            grads = torch.autograd.grad(outputs.sum(), interp)[0]
+        mean_grads = grads.mean(dim=0)
+        return ((inp.squeeze(0) - baseline.squeeze(0)) * mean_grads).detach().cpu().numpy()
+
+    def get_lstm_xai(
+        self, model, last_seq, baseline_seq=None, feature_names=None
     ) -> dict:
-        """
-        PyTorch Integrated Gradients로 T+1 예측에 대한
-        피처(Close·USD_KRW·SOX_Index) 기여도를 계산합니다.
-
-        last_seq   : (1, seq_len, n_feat) 텐서
-        baseline_seq: (1, seq_len, n_feat) 배경 시퀀스 평균
-                      None이면 영 텐서(zero baseline) 사용
-        반환       : {"Price": float, "USD_KRW": float, "SOX Index": float}
-        """
-        feature_names = ["Price", "USD_KRW", "SOX Index"]
+        """피처별 기여도와 시점 구간별(최근/중기/초기) 기여도를 함께 계산합니다."""
+        n_feat = int(last_seq.size(-1))
+        if not feature_names or len(feature_names) != n_feat:
+            default_names = ["Price", "USD_KRW", "SOX Index"]
+            feature_names = (
+                default_names if n_feat == len(default_names)
+                else [f"Feature_{i + 1}" for i in range(n_feat)]
+            )
         try:
-            model.eval()
-            inp = last_seq.clone().float()
-            if baseline_seq is None:
-                baseline = torch.zeros_like(inp)
-            else:
-                baseline = baseline_seq.clone().float().to(inp.device)
+            ig = self._compute_integrated_gradients(model, last_seq, baseline_seq)
+            abs_ig = np.abs(ig)  # (seq_len, n_feat)
 
-            n_steps = 50
-            # 배경 → 입력 사이의 직선 보간 경로를 n_steps개 샘플
-            alphas = torch.linspace(0.0, 1.0, n_steps, device=inp.device)
-            interp = baseline + alphas.view(-1, 1, 1) * (inp - baseline)  # (n_steps, seq, feat)
-            interp = interp.requires_grad_(True)
+            feat_contrib = abs_ig.sum(axis=0)
+            feat_total = float(feat_contrib.sum())
+            feat_shares = (
+                (feat_contrib / feat_total).tolist()
+                if feat_total > 0 else [0.0] * len(feature_names)
+            )
+            feature_importance = dict(zip(feature_names, feat_shares))
 
-            # CUDA(cuDNN)에서는 eval() 상태의 LSTM 역전파가 제한되므로 IG 계산 중에만 cuDNN을 비활성화합니다.
-            with torch.backends.cudnn.flags(enabled=False):
-                # T+1 예측(출력 인덱스 0)의 합으로 스칼라 생성
-                outputs = model(interp)[:, 0]  # (n_steps,)
+            time_contrib = abs_ig.sum(axis=1)  # index 0 = oldest, index -1 = T-1 (most recent)
+            time_total = float(time_contrib.sum())
+            seq_len = len(time_contrib)
+            temporal_importance = []
+            top_lags = []
+            if time_total > 0 and seq_len > 0:
+                norm_time = time_contrib / time_total
+                buckets = [
+                    ("최근 1~5일", max(0, seq_len - 5), seq_len),
+                    ("6~15일 전", max(0, seq_len - 15), max(0, seq_len - 5)),
+                    (f"16~{seq_len}일 전", 0, max(0, seq_len - 15)),
+                ]
+                for label, start_i, end_i in buckets:
+                    if end_i > start_i:
+                        temporal_importance.append({
+                            "bucket": label,
+                            "share": round(float(norm_time[start_i:end_i].sum()), 4),
+                        })
+                top_indices = np.argsort(norm_time)[::-1][:5]
+                for idx in top_indices:
+                    lag = seq_len - int(idx)
+                    top_lags.append({"lag": f"T-{lag}", "share": round(float(norm_time[idx]), 4)})
 
-                # IG = (inp - baseline) * mean_gradient  → (seq_len, n_feat)
-                grads = torch.autograd.grad(outputs.sum(), interp)[0]
-            mean_grads = grads.mean(dim=0)  # (seq_len, n_feat)
-            ig = (inp.squeeze(0) - baseline.squeeze(0)) * mean_grads  # (seq_len, n_feat)
-
-            # 전체 시퀀스 축 합산 → 피처별 기여도 (n_feat,)
-            feat_contrib = ig.abs().sum(dim=0).detach().cpu().numpy()  # (n_feat,)
-
-            total = feat_contrib.sum()
-            if total > 0:
-                feat_contrib = feat_contrib / total
-            else:
-                feat_contrib = np.zeros(len(feature_names))
-
-            return dict(zip(feature_names, feat_contrib.tolist()))
-
+            return {
+                "feature_importance": feature_importance,
+                "temporal_importance": temporal_importance,
+                "top_lags": top_lags,
+            }
         except Exception as e:
             print(f"      ⚠️ Integrated Gradients 계산 실패: {e}")
-            # 실패 시 가짜 고정 중요도를 만들지 않습니다.
             return {}
+
+    def get_feature_importance(
+        self, model, last_seq, baseline_seq=None, feature_names=None
+    ) -> dict:
+        """
+        PyTorch Integrated Gradients로 T+1 예측에 대한 피처 기여도를 계산합니다.
+        """
+        return self.get_lstm_xai(
+            model, last_seq, baseline_seq=baseline_seq, feature_names=feature_names
+        ).get("feature_importance", {})
 
     # ── V3 단독 실행 리포트 ───────────────────
     @staticmethod
