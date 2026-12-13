@@ -1511,3 +1511,995 @@ button {
   .paper-summary-grid { grid-template-columns: repeat(2, 1fr); }
   .xai-bar-row { grid-template-columns: 120px 1fr 48px; }
 }
+
+/* ── 시장 거시지표 티커 바 ── */
+.macro-ticker-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 36px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 22, 40, 0.72);
+  overflow-x: auto;
+}
+.macro-ticker-items {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+.macro-ticker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.macro-label { color: var(--text-secondary); font-weight: 600; font-size: 11px; }
+.macro-price { font-family: "JetBrains Mono", monospace; font-size: 12px; color: var(--text-primary); }
+.macro-pct { font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 600; }
+.macro-pct.up { color: var(--green); }
+.macro-pct.down { color: var(--red); }
+.macro-pct.flat { color: var(--text-secondary); }
+.macro-ticker-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.macro-refresh-btn {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.macro-refresh-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+.macro-loading { color: var(--text-muted); font-size: 12px; }
+
+/* ── 예약 자동 분석 설정 드로어 ── */
+.nav-pill-btn.active {
+  border-color: var(--green);
+  color: var(--green);
+  background: rgba(0, 229, 160, 0.12);
+}
+.schedule-drawer {
+  padding: 12px 36px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(110, 86, 255, 0.07);
+}
+.schedule-drawer-inner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+}
+.schedule-title { font-weight: 700; color: var(--text-primary); }
+.schedule-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+.schedule-field input[type="time"],
+.schedule-field select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.schedule-save-btn {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--purple);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.schedule-save-btn:hover { filter: brightness(1.1); }
+.schedule-status { color: var(--cyan); font-size: 12px; }
+
+/* ── 필터 바 정렬 & 커스텀 관심종목 ── */
+.stocks-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.stocks-filter-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.stocks-sort-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.stocks-sort-wrap select {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.stock-search-result-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border);
+}
+.stock-search-result-row:last-child { border-bottom: 0; }
+.stock-search-result-row .stock-search-result { flex: 1; border-bottom: 0; }
+.search-star-btn {
+  width: 44px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  cursor: pointer;
+}
+.search-star-btn:hover, .search-star-btn.active { color: var(--yellow); background: rgba(245, 197, 24, 0.08); }
+.watchlist-toggle-btn {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.watchlist-toggle-btn:hover { border-color: var(--yellow); color: var(--yellow); }
+.watchlist-toggle-btn.active {
+  border-color: var(--yellow);
+  background: rgba(245, 197, 24, 0.14);
+  color: var(--yellow);
+}
+
+/* ── 기업 펀더멘털 & 실적발표 스트립 ── */
+.fundamentals-section { margin: 12px 0 18px; }
+.fundamentals-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.fund-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
+  min-width: 126px;
+}
+.fund-pill span { font-size: 11px; color: var(--text-secondary); }
+.fund-pill strong { font-size: 13px; font-family: "JetBrains Mono", monospace; color: var(--text-primary); }
+.fund-earnings-warn {
+  border-color: rgba(255, 77, 109, 0.65);
+  background: rgba(255, 77, 109, 0.12);
+}
+.fund-earnings-warn strong { color: var(--red); }
+.fund-range-pill { min-width: 220px; }
+.range-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.range-bar-track {
+  position: relative;
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.range-bar-dot {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--cyan);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 8px var(--cyan);
+}
+
+/* ── 차트 오버레이 툴바 & 거래량 서브패널 ── */
+.chart-toolbar-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+}
+.chart-overlay-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.overlay-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 3px;
+}
+.overlay-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.overlay-chip:hover { border-color: var(--cyan); color: var(--text-primary); }
+.overlay-chip.active {
+  border-color: var(--cyan);
+  background: rgba(0, 212, 255, 0.16);
+  color: var(--cyan);
+}
+.live-volume-panel {
+  position: relative;
+  height: 92px;
+  padding: 20px 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+/* ── 예측 신뢰구간 · 다중 XAI · OOS Equity Curve ── */
+.prediction-band {
+  display: block;
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--cyan);
+  opacity: 0.9;
+}
+.xai-grid { display: flex; flex-direction: column; gap: 14px; }
+.xai-block + .xai-block { padding-top: 12px; border-top: 1px solid var(--border); }
+.xai-bar-fill.xai-fill-time { background: linear-gradient(90deg, var(--yellow), var(--green)); }
+.xai-bar-fill.xai-fill-tabpfn { background: linear-gradient(90deg, #9d6fff, #f472b6); }
+.oos-equity-grid { display: flex; flex-direction: column; gap: 8px; }
+
+/* ── LLM 판단 사후 적중률 카드 ── */
+.llm-accuracy-card {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(110, 86, 255, 0.35);
+  border-radius: 10px;
+  background: rgba(110, 86, 255, 0.06);
+}
+.llm-accuracy-header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.llm-accuracy-header span { font-size: 11px; color: var(--text-secondary); }
+.llm-accuracy-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+.llm-accuracy-kpis span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.llm-accuracy-kpis small { font-size: 11px; color: var(--text-secondary); }
+.llm-accuracy-kpis b { font-size: 15px; font-family: "JetBrains Mono", monospace; }
+
+/* ── AI 단계별 진행률 & 후속 Q&A ── */
+.ai-progress-wrap {
+  width: 100%;
+  margin-top: 8px;
+}
+.ai-progress-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.ai-progress-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--purple), var(--cyan));
+  transition: width 0.35s ease;
+}
+.ai-progress-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ai-step-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.ai-step-pill.done { border-color: rgba(0, 229, 160, 0.45); color: var(--green); background: rgba(0, 229, 160, 0.08); }
+.ai-step-pill.active { border-color: var(--cyan); color: var(--cyan); background: rgba(0, 212, 255, 0.14); font-weight: 700; }
+
+.ai-qa-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.ai-qa-header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.ai-qa-header span { font-size: 11px; color: var(--text-secondary); }
+.ai-qa-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.ai-qa-chip {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ai-qa-chip:hover { border-color: var(--purple); color: #fff; background: rgba(110, 86, 255, 0.18); }
+.ai-qa-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+.ai-qa-msg {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.ai-qa-msg b { display: block; font-size: 11px; margin-bottom: 3px; color: var(--text-secondary); }
+.ai-qa-msg.user { background: rgba(110, 86, 255, 0.16); border: 1px solid rgba(110, 86, 255, 0.35); }
+.ai-qa-msg.assistant { background: var(--bg-card); border: 1px solid var(--border); }
+.ai-qa-msg.error { border-color: rgba(255, 77, 109, 0.45); color: var(--red); }
+.ai-qa-form { display: flex; gap: 8px; }
+.ai-qa-input {
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.ai-qa-submit {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--purple);
+  color: #fff;
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ai-qa-submit:disabled { opacity: 0.5; cursor: wait; }
+
+@media (max-width: 760px) {
+  .macro-ticker-bar, .schedule-drawer { padding-left: 16px; padding-right: 16px; }
+}
+
+/* ==========================================================================
+   심플 · 결과 중심 리디자인 레이어 (가독성 · 계층 구조 개선)
+   ========================================================================== */
+:root {
+  --bg-base: #0b1120;
+  --bg-panel: #111827;
+  --bg-card: rgba(255, 255, 255, 0.038);
+  --bg-card-hover: rgba(255, 255, 255, 0.068);
+  --border: rgba(255, 255, 255, 0.085);
+  --text-primary: #f3f6fc;
+  --text-secondary: #a8b3c7;
+  --text-muted: #707d94;
+}
+
+.navbar {
+  min-height: 60px;
+  padding: 10px 28px;
+}
+
+.main-page,
+.detail-main {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 24px 28px 56px;
+}
+
+/* ── 메인 상단 바 (제목 + 검색 통합) ── */
+.home-top-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+.home-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.home-top-bar .stock-search-section {
+  flex: 1;
+  min-width: 280px;
+  max-width: 520px;
+  margin-bottom: 0;
+}
+
+/* ── 메인 접이식 모의투자 1줄 요약 바 ── */
+.paper-compact-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 11px 16px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+  font-size: 13px;
+}
+.paper-compact-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.paper-compact-info b { font-family: "JetBrains Mono", monospace; }
+.compact-muted { color: var(--text-secondary); font-size: 12px; }
+
+/* ── 메인 종목 카드 3열 지표 ── */
+.card-metrics-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 8px;
+}
+.card-metrics .metric-label { font-size: 11px; }
+.card-metrics .metric-value { font-size: 13px; }
+
+/* ── 상세 상단 액션 바 · 인라인 실행 · 진행률 배너 ── */
+.detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.detail-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.inline-run-controls {
+  gap: 8px;
+}
+.inline-run-controls select {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  font-size: 13px;
+}
+.inline-run-controls .ai-btn {
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: linear-gradient(135deg, var(--purple), #7c5cff);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ai-progress-banner {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid rgba(0, 212, 255, 0.35);
+  border-radius: 12px;
+  background: rgba(0, 212, 255, 0.06);
+}
+.ai-progress-top #ai-run-status {
+  font-size: 13px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* ── 상세 헤더 (더 깔끔하고 간결하게) ── */
+.detail-header {
+  align-items: center;
+  padding-bottom: 16px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.detail-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.detail-name {
+  font-size: clamp(24px, 3.2vw, 32px);
+  font-weight: 800;
+}
+.detail-price {
+  font-size: clamp(26px, 3.6vw, 36px);
+  letter-spacing: -1px;
+}
+.detail-price-sub {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 2px;
+}
+.detail-change { font-size: 14px; }
+.detail-timestamp, .analysis-close { font-size: 12px; color: var(--text-muted); }
+
+/* ── ★ 핵심 분석 결과 히어로 섹션 ★ ── */
+.result-hero-section {
+  margin-bottom: 20px;
+}
+.result-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.25fr);
+  gap: 16px;
+}
+.hero-verdict-card,
+.hero-forecast-card {
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+.hero-verdict-card {
+  border-color: rgba(110, 86, 255, 0.35);
+  background: linear-gradient(155deg, rgba(110, 86, 255, 0.09), rgba(17, 24, 39, 0.96));
+}
+.hero-card-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 0.2px;
+}
+.hero-forecast-meta {
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.hero-verdict-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.hero-signal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 16px;
+  border: 1.5px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.hero-signal-label { font-size: 15px; font-weight: 800; }
+.hero-signal-score { font: 800 18px "JetBrains Mono", monospace; }
+.hero-meta-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: 12px;
+}
+.hero-status-ok { color: var(--green); font-weight: 600; }
+.hero-status-warn { color: var(--yellow); font-weight: 600; }
+.hero-time { color: var(--text-muted); font-size: 11px; font-family: "JetBrains Mono", monospace; }
+.hero-summary-text {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  font-weight: 500;
+  margin-bottom: 10px;
+}
+.hero-sub-line {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  margin-top: 6px;
+}
+.hero-sub-line b {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+.hero-risk-line b {
+  background: rgba(255, 77, 109, 0.16);
+  color: #ff8fa3;
+}
+.hero-empty-note {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 12px 0;
+}
+
+/* ── 히어로 내 예측 카드 (크고 선명하게!) ── */
+.model-prediction-details {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 0;
+}
+.model-prediction-row {
+  grid-template-columns: 92px repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 13px 14px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.model-prediction-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.model-prediction-name {
+  font-size: 14px;
+  font-weight: 800;
+}
+.model-verdict-chip {
+  width: fit-content;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.model-verdict-chip.ok { background: rgba(0, 229, 160, 0.14); color: var(--green); }
+.model-verdict-chip.warn { background: rgba(245, 197, 24, 0.14); color: var(--yellow); }
+.model-prediction-item { gap: 3px; }
+.pred-horizon-lbl { font-size: 11px !important; color: var(--text-secondary) !important; font-weight: 600; }
+.pred-date-sub { color: var(--text-muted); font-weight: 400; }
+.pred-price-val {
+  color: var(--text-primary) !important;
+  font: 700 16px "JetBrains Mono", monospace !important;
+}
+.prediction-change {
+  font: 700 12px "JetBrains Mono", monospace;
+}
+.prediction-band {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+/* ── 심플 4탭 네비게이션 ── */
+.detail-main-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+}
+.detail-main-tab {
+  padding: 10px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.detail-main-tab:hover {
+  border-color: rgba(110, 86, 255, 0.5);
+  color: var(--text-primary);
+}
+.detail-main-tab.active {
+  border-color: var(--purple);
+  background: rgba(110, 86, 255, 0.2);
+  color: #fff;
+}
+.detail-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* ── 탭 1: AI 분석 리포트 (넓고 시원한 전문가 카드) ── */
+.card-surface {
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+.ai-personas-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.persona-card {
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+.persona-card-final {
+  grid-column: 1 / -1;
+  border-color: rgba(110, 86, 255, 0.4);
+  background: linear-gradient(145deg, rgba(110, 86, 255, 0.08), var(--bg-panel));
+}
+.persona-header {
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.persona-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.persona-score { font-size: 20px; }
+.persona-signal { font-size: 12px; font-weight: 700; }
+
+.opinion-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.opinion-sec {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.opinion-tag {
+  display: inline-block;
+  text-align: center;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+.opinion-sec-summary .opinion-tag { background: rgba(0, 212, 255, 0.16); color: var(--cyan); }
+.opinion-sec-evidence .opinion-tag { background: rgba(79, 142, 247, 0.16); color: #8ab4ff; }
+.opinion-sec-risks .opinion-tag { background: rgba(255, 77, 109, 0.16); color: #ff8fa3; }
+.opinion-sec-judgment .opinion-tag { background: rgba(0, 229, 160, 0.16); color: var(--green); }
+.opinion-sec p,
+.opinion-plain {
+  font-size: 14px;
+  line-height: 1.68;
+  color: var(--text-primary);
+}
+.opinion-sec-risks p { color: #e2e8f0; }
+
+/* ── 참고 기사 카드 ── */
+.sources-card {
+  margin-top: 16px;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-card);
+}
+.sources-card h4 {
+  font-size: 14px;
+  margin-bottom: 12px;
+  color: var(--text-primary);
+}
+.sources-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.source-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.source-id-chip {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(110, 86, 255, 0.22);
+  color: #c4b5fd;
+  font: 700 12px "JetBrains Mono", monospace;
+}
+.source-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.source-body strong {
+  font-size: 13px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.source-body small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.source-link {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--cyan);
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.source-link:hover { border-color: var(--cyan); background: rgba(0, 212, 255, 0.1); }
+
+/* ── 모델 검증 표 (13px 선명한 가독성) ── */
+.validation-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 18px 0 12px;
+}
+.validation-card {
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--bg-panel);
+}
+.validation-card-header strong { font-size: 15px; }
+.val-status-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.val-status-pill.ok { background: rgba(0, 229, 160, 0.14); color: var(--green); }
+.val-status-pill.warn { background: rgba(255, 77, 109, 0.16); color: var(--red); }
+.validation-metrics {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.validation-metrics small { font-size: 11px; color: var(--text-secondary); }
+.validation-metrics b { font-size: 14px; color: var(--text-primary); }
+.val-horizon-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.val-horizon-table th,
+.val-horizon-table td {
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-family: "JetBrains Mono", monospace;
+}
+.val-horizon-table th {
+  font-family: "Inter", sans-serif;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.val-details-fold summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 4px 0;
+}
+.val-details-fold .fold-summary span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ── 차트 탭 · 백테스트 탭 정돈 ── */
+.oscillators-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.oscillators-wrap .live-rsi-panel {
+  height: 115px;
+  padding: 20px 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+}
+.live-chart-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.live-price-panel {
+  height: clamp(340px, 48vh, 460px);
+}
+.section-subtitle {
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 10px;
+  color: var(--text-primary);
+}
+.backtest-sub-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.realized-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* ── 반응형 ── */
+@media (max-width: 960px) {
+  .result-hero-grid,
+  .ai-personas-grid,
+  .validation-grid {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 760px) {
+  .main-page, .detail-main { padding: 16px 14px 40px; }
+  .model-prediction-row { grid-template-columns: 1fr; text-align: left; }
+  .model-prediction-item { text-align: left; }
+  .opinion-sec { grid-template-columns: 1fr; gap: 4px; }
+  .detail-price-sub { justify-content: flex-start; }
+}

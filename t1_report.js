@@ -30,6 +30,121 @@
     }
 
     const sharedBt = models.lstm?.strategy_backtest || models.tabpfn?.strategy_backtest;
+
+    // ── 1) OOS 전략별 누적 수익률 곡선(Equity Curve) & 낙폭(Drawdown) 비교 차트 ──
+    if (sharedBt?.strategies && sharedBt?.dates && typeof Chart !== "undefined") {
+      const stratMeta = [
+        ["lstm", "LSTM 전략", "#00d4ff", false],
+        ["tabpfn", "TabPFN 전략", "#9d6fff", false],
+        ["rsi", "RSI 전략", "#f5c518", true],
+        ["buy_hold", "Buy & Hold", "#8f99ad", true],
+      ].filter(([k]) => Array.isArray(sharedBt.strategies[k]?.equity) && sharedBt.strategies[k].equity.length > 1);
+
+      if (stratMeta.length) {
+        const eqLabels = ["시작", ...sharedBt.dates];
+        const eqPanel = document.createElement("section");
+        eqPanel.className = "validation-card oos-chart-card";
+        eqPanel.innerHTML = `
+          <div class="validation-card-header">
+            <strong>📈 OOS 전략별 누적 수익률 곡선 (Equity Curve) &amp; 낙폭(Drawdown)</strong>
+            <span>${escapeHtml(sharedBt.start)} ~ ${escapeHtml(sharedBt.end)} · 비용 차감</span>
+          </div>
+          <p class="oos-legend-note">동일 OOS 구간 기준 초기 자본 0% 대비 누적 수익률(%)과 고점 대비 최대 낙폭(MDD) 추이를 비교합니다.</p>
+          <div class="oos-equity-grid">
+            <div class="oos-canvas-wrap" style="height:260px"><canvas aria-label="전략별 누적 수익률 곡선"></canvas></div>
+            <div class="oos-canvas-wrap" style="height:170px"><canvas aria-label="전략별 낙폭 추이"></canvas></div>
+          </div>`;
+        container.appendChild(eqPanel);
+        const [eqCanvas, ddCanvas] = eqPanel.querySelectorAll("canvas");
+
+        const eqDatasets = stratMeta.map(([k, label, color, dashed]) => ({
+          label,
+          data: sharedBt.strategies[k].equity.map((v) => Number(((v - 1) * 100).toFixed(2))),
+          borderColor: color,
+          borderWidth: dashed ? 1.4 : 2.1,
+          borderDash: dashed ? [5, 4] : [],
+          pointRadius: 0,
+          tension: 0.15,
+        }));
+
+        const ddDatasets = stratMeta.map(([k, label, color, dashed]) => {
+          let peak = -Infinity;
+          const dd = sharedBt.strategies[k].equity.map((v) => {
+            if (v > peak) peak = v;
+            return peak > 0 ? Number((((v / peak) - 1) * 100).toFixed(2)) : 0;
+          });
+          return {
+            label,
+            data: dd,
+            borderColor: color,
+            backgroundColor: dashed ? "transparent" : `${color}22`,
+            fill: !dashed,
+            borderWidth: dashed ? 1.2 : 1.7,
+            borderDash: dashed ? [5, 4] : [],
+            pointRadius: 0,
+            tension: 0.15,
+          };
+        });
+
+        oosCharts.push(
+          new Chart(eqCanvas, {
+            type: "line",
+            data: { labels: eqLabels, datasets: eqDatasets },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              animation: false,
+              interaction: { mode: "index", intersect: false },
+              plugins: {
+                legend: { labels: { color: "#8f99ad", boxWidth: 12, font: { size: 11 } } },
+                tooltip: {
+                  backgroundColor: "rgba(8,13,26,.96)",
+                  callbacks: { label: (ctx) => ` ${ctx.dataset.label}: ${ctx.parsed.y >= 0 ? "+" : ""}${ctx.parsed.y.toFixed(2)}%` },
+                },
+              },
+              scales: {
+                x: { grid: { color: "rgba(255,255,255,.05)" }, ticks: { color: "#8f99ad", maxTicksLimit: 9, maxRotation: 0 } },
+                y: {
+                  position: "right",
+                  grid: { color: (c) => (c.tick.value === 0 ? "rgba(255,255,255,.35)" : "rgba(255,255,255,.05)") },
+                  ticks: { color: "#8f99ad", callback: (v) => `${v >= 0 ? "+" : ""}${v}%` },
+                },
+              },
+            },
+          })
+        );
+
+        oosCharts.push(
+          new Chart(ddCanvas, {
+            type: "line",
+            data: { labels: eqLabels, datasets: ddDatasets },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              animation: false,
+              interaction: { mode: "index", intersect: false },
+              plugins: {
+                legend: { display: false },
+                tooltip: {
+                  backgroundColor: "rgba(8,13,26,.96)",
+                  callbacks: { label: (ctx) => ` ${ctx.dataset.label} 낙폭: ${ctx.parsed.y.toFixed(2)}%` },
+                },
+              },
+              scales: {
+                x: { grid: { color: "rgba(255,255,255,.05)" }, ticks: { color: "#8f99ad", maxTicksLimit: 9, maxRotation: 0 } },
+                y: {
+                  max: 0,
+                  position: "right",
+                  grid: { color: "rgba(255,255,255,.05)" },
+                  ticks: { color: "#8f99ad", callback: (v) => `${v}%` },
+                },
+              },
+            },
+          })
+        );
+      }
+    }
+
     entries.forEach(([key, label]) => {
       const metrics = models[key];
       const bt = metrics?.strategy_backtest || sharedBt;
