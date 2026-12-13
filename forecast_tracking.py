@@ -209,4 +209,158 @@ def realized_summary_for_llm(connection, name, history=None):
         text.append(f"  가장 최근 완료 {last['target_date']}: 예측 {last['prediction']:.4f}, 실제 {last['actual']:.4f}, 오차율 {last['error_pct']:+.2f}%.")
     text.append(f"판단 근거 참고 비중: ML 예측 {ml_weight}% : 뉴스 {news_weight}%. 기본 40:60. 충분한 실제 성과로 두 모델 모두 개선된 경우만 50:50, 두 모델 모두 naive 미달이면 30:70. 표본 부족·성과 혼재·평가 불가는 기본 유지. 한 번에 최대 10%포인트 범위이고 실행마다 누적 조정하지 않음. LSTM:TabPFN 비율이 아니며 전문가 점수를 이 비율로 산술 합산하지 말 것. 뉴스도 제목만 있거나 확인되지 않았으면 높은 신뢰를 부여하지 말고 전체 판단을 보류할 수 있음. 비율은 참고 우선순위이며 확률·신뢰도·자동매매 비중이 아님.")
     text.append('한 번 맞았다고 신뢰도를 올리지 말 것. 비중 상향은 매수 점수 상승이 아니라 모델 방향성 근거의 상대적 비중 조절이며, 매수·매도 모두에 적용. T+1 성과를 T+4/T+7 신뢰도로 확대하지 말 것.')
+    try:
+        llm_perf = llm_decision_history(connection, name, horizon=1, unique_targets=True, preloaded_history=history)
+        lsum = llm_perf.get('summary') or {}
+        if lsum.get('directional_count', 0) > 0:
+            text.append(
+                f"참고용 LLM 최종결정자 과거 T+1 방향성 판단: 평가 {lsum['total_evaluated']}건 중 "
+                f"방향성(매수/매도) {lsum['directional_count']}건 적중 {lsum['hits']}건"
+                f"({lsum['hit_rate_pct']:.1f}%), 관망 {lsum['hold_count']}건, "
+                f"방향 평균 수익률 {lsum['avg_directional_return_pct']:+.2f}%."
+            )
+    except Exception:
+        pass
     return '\n'.join(text)
+
+
+def llm_decision_history(connection, name, horizon=1, unique_targets=True, preloaded_history=None):
+    """최종결정자(LLM)의 과거 매수/매도/관망 판단을 T+1/T+4/T+7 실제 종가와 대조해 사후 적중률을 집계합니다."""
+    if horizon not in (1, 4, 7):
+        raise ValueError('지원 기간은 1, 4, 7 거래일입니다.')
+    has_persona = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='persona_discussion_log'"
+    ).fetchone()
+    if not has_persona:
+        return {
+            'history': [],
+            'summary': {
+                'total_evaluated': 0, 'directional_count': 0, 'hold_count': 0,
+                'buy_count': 0, 'sell_count': 0, 'hits': 0,
+                'hit_rate_pct': None, 'avg_directional_return_pct': None,
+            },
+        }
+    p_cols = {r[1] for r in connection.execute('PRAGMA table_info(persona_discussion_log)')}
+    if 'analysis_id' not in p_cols:
+        return {
+            'history': [],
+            'summary': {
+                'total_evaluated': 0, 'directional_count': 0, 'hold_count': 0,
+                'buy_count': 0, 'sell_count': 0, 'hits': 0,
+                'hit_rate_pct': None, 'avg_directional_return_pct': None,
+            },
+        }
+
+    ml_history = preloaded_history if preloaded_history is not None else forecast_history(
+        connection, name, horizon, unique_targets=unique_targets
+    )
+    if not ml_history:
+        return {
+            'history': [],
+            'summary': {
+                'total_evaluated': 0, 'directional_count': 0, 'hold_count': 0,
+                'buy_count': 0, 'sell_count': 0, 'hits': 0,
+                'hit_rate_pct': None, 'avg_directional_return_pct': None,
+            },
+        }
+
+    analysis_ids = [row['analysis_id'] for row in ml_history if row.get('analysis_id') is not None]
+    if not analysis_ids:
+        return {
+            'history': [],
+            'summary': {
+                'total_evaluated': 0, 'directional_count': 0, 'hold_count': 0,
+                'buy_count': 0, 'sell_count': 0, 'hits': 0,
+                'hit_rate_pct': None, 'avg_directional_return_pct': None,
+            },
+        }
+
+    placeholders = ','.join('?' for _ in analysis_ids)
+    status_col = 'analysis_status' if 'analysis_status' in p_cols else 'NULL AS analysis_status'
+    p_rows = connection.execute(
+        f"""
+        SELECT id, analysis_id, score, opinion, timestamp, {status_col}
+        FROM persona_discussion_log
+        WHERE ticker_name = ? AND persona = '최종결정자' AND analysis_id IN ({placeholders})
+        ORDER BY id DESC
+        """,
+        [name, *analysis_ids],
+    ).fetchall()
+    latest_by_aid = {}
+    for row in p_rows:
+        aid = row['analysis_id']
+        if aid not in latest_by_aid:
+            latest_by_aid[aid] = dict(row)
+
+    records = []
+    total_evaluated = 0
+    directional_count = 0
+    hold_count = 0
+    buy_count = 0
+    sell_count = 0
+    hits = 0
+    directional_returns = []
+
+    for ml_row in ml_history:
+        p = latest_by_aid.get(ml_row['analysis_id'])
+        if not p or p.get('score') is None:
+            continue
+        score = float(p['score'])
+        action = 'buy' if score > 0.1 else 'sell' if score < -0.1 else 'hold'
+        base = ml_row.get('reference_close')
+        actual = ml_row.get('actual')
+        actual_return_pct = None
+        directional_return_pct = None
+        decision_correct = None
+
+        if ml_row['status'] == 'complete' and base and actual and base > 0:
+            actual_return_pct = (actual - base) / base * 100.0
+            total_evaluated += 1
+            if action == 'buy':
+                buy_count += 1
+                directional_count += 1
+                decision_correct = actual > base
+                directional_return_pct = actual_return_pct
+            elif action == 'sell':
+                sell_count += 1
+                directional_count += 1
+                decision_correct = actual < base
+                directional_return_pct = -actual_return_pct
+            else:
+                hold_count += 1
+            if decision_correct is True:
+                hits += 1
+            if directional_return_pct is not None:
+                directional_returns.append(directional_return_pct)
+
+        records.append({
+            'analysis_id': ml_row['analysis_id'],
+            'saved_at': ml_row['saved_at'],
+            'target_date': ml_row['target_date'],
+            'status': ml_row['status'],
+            'analysis_status': p.get('analysis_status'),
+            'score': round(score, 3),
+            'action': action,
+            'reference_close': base,
+            'actual': actual,
+            'actual_return_pct': round(actual_return_pct, 2) if actual_return_pct is not None else None,
+            'directional_return_pct': round(directional_return_pct, 2) if directional_return_pct is not None else None,
+            'decision_correct': decision_correct,
+        })
+
+    return {
+        'history': records,
+        'summary': {
+            'total_evaluated': total_evaluated,
+            'directional_count': directional_count,
+            'hold_count': hold_count,
+            'buy_count': buy_count,
+            'sell_count': sell_count,
+            'hits': hits,
+            'hit_rate_pct': round(hits / directional_count * 100.0, 1) if directional_count > 0 else None,
+            'avg_directional_return_pct': (
+                round(sum(directional_returns) / len(directional_returns), 2)
+                if directional_returns else None
+            ),
+        },
+    }

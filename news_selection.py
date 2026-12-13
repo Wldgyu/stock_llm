@@ -13,10 +13,13 @@ COMPANIES = {
     '마이크로소프트': ('Microsoft', ('microsoft', '마이크로소프트')),
 }
 TOPICS = {
-    '실적·자본정책': (3, r'\b(earnings|profit|revenue|guidance|dividend|buyback|loss|sales)\b|실적|영업이익|매출|배당|자사주'),
+    '실적·자본정책': (3, r'\b(earnings|profit|revenue|guidance|dividend|buyback|loss|sales|eps|margin|forecast)\b|실적|영업이익|매출|배당|자사주|순이익|가이던스'),
     '반도체·수요': (2, r'\b(chips?|semiconductors?|hbm|dram|nand|foundry|gpu|data centers?|demand)\b|반도체|파운드리|수요'),
-    '계약·투자': (3, r'\b(contracts?|orders?|acquisition|merger|investment|capex|supply deal)\b|수주|인수|합병|설비투자|공급계약'),
-    '규제·생산위험': (3, r'\b(strike|walkout|shutdown|production halt|export|sanctions?|tariffs?|antitrust|recall)\b|파업|생산중단|수출규제|관세|리콜'),
+    '계약·투자': (3, r'\b(contracts?|orders?|acquisition|merger|investment|capex|supply deal|partnership|joint venture)\b|수주|인수|합병|설비투자|공급계약|제휴|합작'),
+    '규제·생산위험': (3, r'\b(strike|walkout|shutdown|production halt|export|sanctions?|tariffs?|antitrust|recall|lawsuit|probe|investigation)\b|파업|생산중단|수출규제|관세|리콜|소송|규제|조사'),
+    '애널리스트·밸류에이션': (2, r'\b(upgrade[ds]?|downgrade[ds]?|price target|analyst|outperform|underperform|overweight|underweight|valuation|ipo|stock split)\b|목표주가|목표가|투자의견|상향|하향|컨센서스|액면분할'),
+    '사업·기술·승인': (2, r'\b(ai|artificial intelligence|cloud|software|autonomous|ev|electric vehicle|battery|fda|clinical trial|approval|patent|restructuring|layoffs?|ceo)\b|인공지능|클라우드|자율주행|전기차|배터리|임상|승인|특허|구조조정|신사업'),
+    '거시·금리·수급': (2, r'\b(fed|federal reserve|interest rate|inflation|recession|bond yield|exchange rate|foreign investors?|short squeeze|rally|plunge|selloff)\b|금리|연준|인플레이션|환율|외국인|기관|공매도|급등|급락'),
 }
 
 
