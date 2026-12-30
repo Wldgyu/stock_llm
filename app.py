@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import pandas as pd
@@ -22,6 +23,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 from database import DB_PATH, connect_db, table_exists
 import paper_trading
+from trading_dates import market_session_status
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +46,7 @@ app = Flask(__name__, static_folder=None)
 
 _price_cache = {}
 _candle_cache = {}
+_sparkline_cache = {}  # {symbol: {"values": list[float], "fetched_at": float}}
 _dynamic_watchlist = {}
 _market_overview_cache = {"items": [], "fetched_at": 0.0, "updated_at": ""}
 _fundamentals_cache = {}  # {symbol: {"data": dict, "fetched_at": float}}
@@ -51,6 +54,7 @@ _cache_lock = threading.Lock()
 _paper_order_lock = threading.Lock()
 _poll_thread = None
 _scheduler_thread = None
+_analysis_worker_thread = None
 _analysis_job_lock = threading.Lock()
 ANALYSIS_STEPS = [
     "주가·거시 데이터",
@@ -62,9 +66,11 @@ ANALYSIS_STEPS = [
     "최종결정자",
 ]
 _analysis_job = {
-    "status": "idle", "name": None, "symbol": None, "mode": None, "message": "",
+    "status": "idle", "name": None, "symbol": None, "mode": None, "scope": "official", "message": "",
     "step_index": 0, "total_steps": len(ANALYSIS_STEPS), "step_label": "", "steps": ANALYSIS_STEPS,
 }
+_analysis_queue = []  # [{"name", "symbol", "mode", "scope"}]
+_analysis_recent = []  # 최근 완료 5건 기록
 _fx_cache = {}  # {currency: {"rate": float, "fetched_at": float}}
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.^=-]{1,24}$")
 STEP_MARKER_PATTERN = re.compile(r"\[STEP\s+(\d+)/(\d+)\]\s*(.+)")
@@ -177,6 +183,82 @@ def _quote_for(name, meta):
     }
 
 
+def _refresh_sparklines(symbols):
+    """관심종목의 최근 14거래일 종가 스파크라인을 배치로 가볍게 갱신합니다(10분 TTL)."""
+    now = time.time()
+    with _cache_lock:
+        stale = [
+            sym for sym in symbols
+            if sym not in _sparkline_cache or (now - _sparkline_cache[sym]["fetched_at"] > 600)
+        ]
+    if not stale:
+        return
+    try:
+        raw = yf.download(
+            stale if len(stale) > 1 else stale[0],
+            period="1mo",
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+            group_by="ticker" if len(stale) > 1 else "column",
+        )
+        if raw is None or raw.empty:
+            return
+        updated = {}
+        if len(stale) == 1:
+            closes = raw["Close"] if "Close" in raw.columns else raw.iloc[:, 0]
+            if isinstance(closes, pd.DataFrame):
+                closes = closes.iloc[:, 0]
+            vals = [round(float(v), 4) for v in closes.dropna().tail(14).tolist() if pd.notna(v)]
+            if len(vals) >= 2:
+                updated[stale[0]] = {"values": vals, "fetched_at": now}
+        else:
+            for sym in stale:
+                try:
+                    sub = raw[sym] if sym in raw.columns.get_level_values(0) else None
+                    if sub is None or sub.empty or "Close" not in sub.columns:
+                        continue
+                    vals = [round(float(v), 4) for v in sub["Close"].dropna().tail(14).tolist() if pd.notna(v)]
+                    if len(vals) >= 2:
+                        updated[sym] = {"values": vals, "fetched_at": now}
+                except Exception:
+                    continue
+        if updated:
+            with _cache_lock:
+                _sparkline_cache.update(updated)
+    except Exception as exc:
+        print(f"[스파크라인] 배치 갱신 생략: {exc}")
+
+
+def _evaluate_pending_paper_orders():
+    """대기 중인 모의투자 예약 주문이 있으면 최신 시세로 조건 체결을 점검합니다."""
+    with _cache_lock:
+        live_prices = {s: q["price"] for s, q in _price_cache.items() if q.get("price") is not None}
+    if not live_prices:
+        return
+    with _paper_order_lock:
+        conn = get_connection()
+        try:
+            if not table_exists(conn, "paper_pending_orders"):
+                return
+            open_rows = conn.execute(
+                "SELECT DISTINCT currency FROM paper_pending_orders WHERE status = 'open'"
+            ).fetchall()
+            if not open_rows:
+                return
+            currencies = {r["currency"] for r in open_rows} | {"USD"}
+            fx_rates = _get_fx_rates_for(currencies)
+            personas = _latest_persona_map(conn)
+            ai_scores = {name: p.get("score") for name, p in personas.items() if p.get("score") is not None}
+            filled = paper_trading.evaluate_pending_orders(conn, live_prices, fx_rates=fx_rates, ai_score_map=ai_scores)
+            for t in filled:
+                print(f"[모의투자 예약 체결] {t['name']}({t['symbol']}) {t['order_type']} {t['quantity']}주 @ {t['price']}")
+        except Exception as exc:
+            print(f"[모의투자 예약 점검] 오류: {exc}")
+        finally:
+            conn.close()
+
+
 def _poll_prices():
     while True:
         now = time.time()
@@ -194,7 +276,7 @@ def _poll_prices():
                 for item in _dynamic_watchlist.values()
             ]
 
-        # 사용자 커스텀 관심종목 + 보유 중인 모의투자 종목도 실시간 폴링 대상에 포함합니다.
+        # 사용자 커스텀 관심종목 + 보유·예약 중인 모의투자 종목도 실시간 폴링 대상에 포함합니다.
         watchlist_items = list(WATCHLIST.items())
         try:
             conn_poll = get_connection()
@@ -217,24 +299,57 @@ def _poll_prices():
                                 },
                             )
                         )
+                if table_exists(conn_poll, "paper_pending_orders"):
+                    for row in conn_poll.execute(
+                        "SELECT symbol, name, currency FROM paper_pending_orders WHERE status = 'open'"
+                    ).fetchall():
+                        dynamic_items.append(
+                            (
+                                row["name"],
+                                {
+                                    "name": row["name"],
+                                    "symbol": row["symbol"],
+                                    "currency": row["currency"],
+                                    "exchange": "",
+                                },
+                            )
+                        )
             finally:
                 conn_poll.close()
         except Exception as exc:
             print(f"[실시간 시세] 관심/보유 종목 조회 실패: {exc}")
 
-        targets = watchlist_items + dynamic_items
+        deduped = []
         seen_symbols = set()
-        for name, meta in targets:
-            if meta["symbol"] in seen_symbols:
+        for name, meta in watchlist_items + dynamic_items:
+            sym = meta["symbol"]
+            if sym in seen_symbols:
                 continue
-            seen_symbols.add(meta["symbol"])
-            try:
-                quote = _quote_for(name, meta)
-                if quote:
-                    with _cache_lock:
-                        _price_cache[meta["symbol"]] = quote
-            except Exception as exc:
-                print(f"[실시간 시세] {meta['symbol']} 조회 실패: {exc}")
+            seen_symbols.add(sym)
+            deduped.append((name, meta))
+
+        if deduped:
+            max_workers = min(6, len(deduped))
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="quote-fetch") as pool:
+                future_map = {
+                    pool.submit(_quote_for, name, meta): meta["symbol"]
+                    for name, meta in deduped
+                }
+                for fut in as_completed(future_map):
+                    sym = future_map[fut]
+                    try:
+                        quote = fut.result()
+                        if quote:
+                            with _cache_lock:
+                                _price_cache[sym] = quote
+                    except Exception as exc:
+                        print(f"[실시간 시세] {sym} 조회 실패: {exc}")
+
+            wl_symbols = [meta["symbol"] for _, meta in watchlist_items]
+            if wl_symbols:
+                _refresh_sparklines(wl_symbols)
+            _evaluate_pending_paper_orders()
+
         time.sleep(POLL_INTERVAL)
 
 
@@ -432,49 +547,35 @@ def _scheduler_loop():
                 finally:
                     conn.close()
                 if should_run and wl:
-                    with _analysis_job_lock:
-                        busy = _analysis_job["status"] == "running"
-                    if not busy:
-                        mode = sched["mode"] if sched["mode"] in ("simple", "professional") else "simple"
-                        ok_count, fail_count = 0, 0
-                        for stock_name, meta in wl.items():
-                            with _analysis_job_lock:
-                                _analysis_job.update({
-                                    "status": "running",
-                                    "name": stock_name,
-                                    "symbol": meta["symbol"],
-                                    "mode": mode,
-                                    "message": f"[예약 분석] {stock_name}({meta['symbol']}) 시작...",
-                                    "step_index": 0,
-                                    "total_steps": len(ANALYSIS_STEPS),
-                                    "step_label": "예약 분석 준비 중",
-                                    "steps": ANALYSIS_STEPS,
-                                })
-                            _run_analysis_job(stock_name, meta["symbol"], mode)
-                            with _analysis_job_lock:
-                                st = _analysis_job.get("status")
-                            if st in ("complete", "partial"):
-                                ok_count += 1
-                            else:
-                                fail_count += 1
-                        conn = get_connection()
-                        try:
-                            _init_schedule_table(conn)
-                            conn.execute(
-                                """
-                                UPDATE analysis_schedule
-                                SET last_run_date = ?, last_status = ?, updated_at = ?
-                                WHERE id = 1
-                                """,
-                                (
-                                    today_str,
-                                    f"완료 (성공 {ok_count} · 실패 {fail_count})",
-                                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                ),
-                            )
-                            conn.commit()
-                        finally:
-                            conn.close()
+                    mode = sched["mode"] if sched["mode"] in ("simple", "professional") else "simple"
+                    items = [
+                        {
+                            "name": stock_name,
+                            "symbol": meta["symbol"],
+                            "mode": mode,
+                            "scope": market_session_status(meta["symbol"])["recommended_scope"],
+                        }
+                        for stock_name, meta in wl.items()
+                    ]
+                    enqueued, _ = _enqueue_analysis_items(items)
+                    conn = get_connection()
+                    try:
+                        _init_schedule_table(conn)
+                        conn.execute(
+                            """
+                            UPDATE analysis_schedule
+                            SET last_run_date = ?, last_status = ?, updated_at = ?
+                            WHERE id = 1
+                            """,
+                            (
+                                today_str,
+                                f"예약 등록 ({enqueued}종목)",
+                                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            ),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
         except Exception as exc:
             print(f"[예약 분석 스케줄러] 오류: {exc}")
         time.sleep(30)
@@ -584,10 +685,14 @@ def _model_validation_payload(analysis):
         if isinstance(metrics, dict):
             models[model_name] = metrics
 
+    lstm_m = models.get("lstm")
+    if isinstance(lstm_m, dict) and isinstance(lstm_m.get("ensemble_metrics"), dict):
+        models["ensemble"] = lstm_m["ensemble_metrics"]
+
     warnings = [
         metrics["baseline_warning"]
-        for metrics in models.values()
-        if metrics.get("baseline_warning")
+        for key, metrics in models.items()
+        if key != "ensemble" and metrics.get("baseline_warning")
     ]
     return {
         "models": models,
@@ -607,7 +712,7 @@ def _parse_json_field(raw_value):
         return None
 
 
-def _stock_payload(name, analysis=None, persona=None, watchlist_map=None):
+def _stock_payload(name, analysis=None, persona=None, watchlist_map=None, include_validation=True):
     analysis = analysis or {}
     persona = persona or {}
     wl = watchlist_map if watchlist_map is not None else WATCHLIST
@@ -617,6 +722,7 @@ def _stock_payload(name, analysis=None, persona=None, watchlist_map=None):
 
     with _cache_lock:
         quote = dict(_price_cache.get(symbol, {}))
+        spark = list((_sparkline_cache.get(symbol) or {}).get("values") or [])
 
     rsi = _to_float(analysis.get("rsi"))
     if rsi is not None:
@@ -661,8 +767,15 @@ def _stock_payload(name, analysis=None, persona=None, watchlist_map=None):
         "tabpfn_t1": analysis.get("tabpfn_t1"),
         "tabpfn_t4": analysis.get("tabpfn_t4"),
         "tabpfn_t7": analysis.get("tabpfn_t7"),
-        "model_validation": _model_validation_payload(analysis),
-        "fundamentals": _parse_json_field(analysis.get("fundamentals_json")),
+        "ensemble_t1": analysis.get("ensemble_t1"),
+        "ensemble_t4": analysis.get("ensemble_t4"),
+        "ensemble_t7": analysis.get("ensemble_t7"),
+        "analysis_scope": analysis.get("analysis_scope") or "official",
+        "intraday_snapshot": _parse_json_field(analysis.get("intraday_snapshot_json")),
+        "sector_benchmark": _parse_json_field(analysis.get("sector_benchmark_json")),
+        "sparkline": spark,
+        "model_validation": _model_validation_payload(analysis) if include_validation else None,
+        "fundamentals": _parse_json_field(analysis.get("fundamentals_json")) if include_validation else None,
         "risk_score": analysis.get("risk_score"),
         "analysis_id": analysis.get("id"),
         "llm_status": (persona.get("analysis_status") or ("failed" if persona.get("score") is None else "complete")) if persona else "unavailable",
@@ -904,8 +1017,8 @@ def api_market_overview():
                 "cached": True,
             })
 
-    items = []
-    for key, label, sym, unit in MARKET_OVERVIEW_SYMBOLS:
+    def _fetch_one_macro(entry):
+        key, label, sym, unit = entry
         price = None
         prev = None
         try:
@@ -924,11 +1037,11 @@ def api_market_overview():
         except Exception as exc:
             app.logger.warning("시장 지표(%s) 조회 실패: %s", sym, exc)
         if price is None:
-            continue
+            return None
         prev = prev or price
         change = price - prev
         pct = (change / prev * 100.0) if prev else 0.0
-        items.append({
+        return {
             "key": key,
             "label": label,
             "symbol": sym,
@@ -936,7 +1049,12 @@ def api_market_overview():
             "change": round(change, 2),
             "pct": round(pct, 2),
             "unit": unit,
-        })
+        }
+
+    items = []
+    with ThreadPoolExecutor(max_workers=len(MARKET_OVERVIEW_SYMBOLS), thread_name_prefix="macro-fetch") as pool:
+        results = list(pool.map(_fetch_one_macro, MARKET_OVERVIEW_SYMBOLS))
+    items = [item for item in results if item is not None]
 
     updated_at = datetime.now().strftime("%H:%M:%S")
     if items:
@@ -957,7 +1075,7 @@ def api_stocks():
         names = list(user_wl)
         names.extend(sorted((set(analyses) | set(personas)) - set(names)))
         stocks = [
-            _stock_payload(name, analyses.get(name), personas.get(name), watchlist_map=user_wl)
+            _stock_payload(name, analyses.get(name), personas.get(name), watchlist_map=user_wl, include_validation=False)
             for name in names
         ]
         return jsonify({"stocks": stocks, "watchlist_count": len(user_wl)})
@@ -1010,11 +1128,17 @@ def api_stock_detail(name):
         latest.pop("lstm_metrics_json", None)
         latest.pop("tabpfn_metrics_json", None)
         latest.pop("fundamentals_json", None)
+        latest.pop("intraday_snapshot_json", None)
+        latest.pop("sector_benchmark_json", None)
         latest["model_validation"] = stock["model_validation"]
         latest["fundamentals"] = stock["fundamentals"]
+        latest["analysis_scope"] = stock["analysis_scope"]
+        latest["intraday_snapshot"] = stock["intraday_snapshot"]
+        latest["sector_benchmark"] = stock["sector_benchmark"]
         stock.update(
             {
                 "latest": latest,
+                "market_session": market_session_status(stock["symbol"]) if stock["symbol"] else None,
                 "history_count": history_count,
                 "message": None if analysis else "이 종목은 실시간 데이터만 제공됩니다.",
             }
@@ -1141,7 +1265,15 @@ def api_stock_ai(name):
                 sources = []
         except (TypeError, ValueError):
             sources = []
-        return jsonify({"name": name, "personas": personas, "final": final, "status": status, "news_sources": sources})
+        return jsonify({
+            "name": name,
+            "personas": personas,
+            "final": final,
+            "status": status,
+            "news_sources": sources,
+            "analysis_scope": analysis.get("analysis_scope") or "official",
+            "intraday_snapshot": _parse_json_field(analysis.get("intraday_snapshot_json")),
+        })
     finally:
         connection.close()
 
@@ -1152,12 +1284,20 @@ def _build_ai_qa_snapshot(connection, name: str) -> str:
     if not analysis:
         return ""
     lines = [
-        f"종목: {name} ({analysis.get('symbol', '')})",
+        f"종목: {name} ({analysis.get('symbol', '')}) | 분석유형: {analysis.get('analysis_scope') or 'official'}",
         f"기준일: {analysis.get('data_date') or analysis.get('timestamp')} | 기준 종가: {analysis.get('last_close')}",
         f"RSI: {analysis.get('rsi')} ({analysis.get('trend')}) | 지지선: {analysis.get('support')} | 저항선: {analysis.get('resistance')} | 리스크: {analysis.get('risk_score')}/10",
         f"LSTM 예측: T+1={analysis.get('lstm_t1')}, T+4={analysis.get('lstm_t4')}, T+7={analysis.get('lstm_t7')}",
         f"TabPFN 예측: T+1={analysis.get('tabpfn_t1')}, T+4={analysis.get('tabpfn_t4')}, T+7={analysis.get('tabpfn_t7')}",
+        f"앙상블 예측: T+1={analysis.get('ensemble_t1')}, T+4={analysis.get('ensemble_t4')}, T+7={analysis.get('ensemble_t7')}",
     ]
+    snap = _parse_json_field(analysis.get("intraday_snapshot_json"))
+    if isinstance(snap, dict):
+        lines.append(
+            f"장중 스냅샷({snap.get('snapshot_time')}): 현재가={snap.get('live_price')}, "
+            f"등락={snap.get('day_change_pct')}%, VWAP={snap.get('vwap')}, 거래량배수={snap.get('volume_ratio_20d')}, "
+            f"체크포인트={snap.get('tactical_cues')}"
+        )
     fund = _parse_json_field(analysis.get("fundamentals_json"))
     if isinstance(fund, dict):
         f_items = [
@@ -1291,12 +1431,23 @@ def api_schedule():
         connection.close()
 
 
-def _run_analysis_job(name, symbol, mode):
+def _analysis_job_snapshot():
+    """현재 실행 작업 + 대기열 + 최근 완료 이력을 스냅샷으로 반환합니다(_analysis_job_lock 보유 상태에서 호출)."""
+    return {
+        **_analysis_job,
+        "queue": [dict(item) for item in _analysis_queue],
+        "queue_length": len(_analysis_queue),
+        "recent_completed": [dict(item) for item in _analysis_recent[-5:]],
+    }
+
+
+def _run_analysis_job(name, symbol, mode, scope="official"):
     """별도 Python 프로세스에서 한 종목을 분석하고 단계별 진행 상황을 보관합니다."""
     global _analysis_job
+    scope = scope if scope in ("official", "intraday") else "official"
     command = [
         sys.executable, "-X", "utf8", "-B", "-u", os.path.join(BASE_DIR, "llm_stock.py"),
-        "--mode", mode, "--name", name, "--symbol", symbol,
+        "--mode", mode, "--scope", scope, "--name", name, "--symbol", symbol,
     ]
     child_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
@@ -1336,10 +1487,110 @@ def _run_analysis_job(name, symbol, mode):
             if status in ("complete", "partial"):
                 _analysis_job["step_index"] = _analysis_job.get("total_steps", len(ANALYSIS_STEPS))
                 _analysis_job["step_label"] = message
+            _analysis_recent.append({
+                "name": name,
+                "symbol": symbol,
+                "mode": mode,
+                "scope": scope,
+                "status": status,
+                "message": message,
+                "finished_at": datetime.now().strftime("%H:%M:%S"),
+            })
+            if len(_analysis_recent) > 20:
+                del _analysis_recent[:-20]
     except Exception as exc:
         with _analysis_job_lock:
             _analysis_job["status"] = "failed"
             _analysis_job["message"] = f"분석 시작 실패: {exc}"
+
+
+def _drain_analysis_queue():
+    """단일 워커 스레드에서 대기열 작업을 순차 처리합니다(GPU 메모리·SQLite 충돌 방지)."""
+    global _analysis_job, _analysis_worker_thread
+    while True:
+        with _analysis_job_lock:
+            if _analysis_job.get("status") == "running":
+                # 첫 작업은 이미 running으로 세팅되어 진입합니다.
+                item = {
+                    "name": _analysis_job["name"],
+                    "symbol": _analysis_job["symbol"],
+                    "mode": _analysis_job["mode"],
+                    "scope": _analysis_job.get("scope", "official"),
+                }
+            elif _analysis_queue:
+                item = _analysis_queue.pop(0)
+                _analysis_job = {
+                    "status": "running",
+                    "name": item["name"],
+                    "symbol": item["symbol"],
+                    "mode": item["mode"],
+                    "scope": item["scope"],
+                    "message": f"{item['name']}({item['symbol']}) 분석 프로세스를 시작하는 중...",
+                    "step_index": 0,
+                    "total_steps": len(ANALYSIS_STEPS),
+                    "step_label": "분석 프로세스 시작 중...",
+                    "steps": ANALYSIS_STEPS,
+                }
+            else:
+                _analysis_worker_thread = None
+                return
+        _run_analysis_job(item["name"], item["symbol"], item["mode"], item["scope"])
+        # 완료 후 대기열에 남은 작업이 없으면 워커 종료
+        with _analysis_job_lock:
+            if not _analysis_queue:
+                _analysis_worker_thread = None
+                return
+
+
+def _enqueue_analysis_items(items):
+    """중복 실행을 제외하고 분석 작업들을 큐에 등록한 뒤 워커 스레드를 가동합니다."""
+    global _analysis_job, _analysis_worker_thread
+    enqueued = 0
+    skipped = 0
+    need_worker = False
+    with _analysis_job_lock:
+        active_symbols = set()
+        if _analysis_job.get("status") == "running" and _analysis_job.get("symbol"):
+            active_symbols.add(_analysis_job["symbol"])
+        for q_item in _analysis_queue:
+            active_symbols.add(q_item["symbol"])
+
+        for item in items:
+            sym = item["symbol"]
+            if sym in active_symbols:
+                skipped += 1
+                continue
+            active_symbols.add(sym)
+            enqueued += 1
+            if _analysis_job.get("status") != "running" and not _analysis_queue and not need_worker:
+                _analysis_job = {
+                    "status": "running",
+                    "name": item["name"],
+                    "symbol": sym,
+                    "mode": item["mode"],
+                    "scope": item["scope"],
+                    "message": f"{item['name']}({sym}) 분석 프로세스를 시작하는 중...",
+                    "step_index": 0,
+                    "total_steps": len(ANALYSIS_STEPS),
+                    "step_label": "분석 프로세스 시작 중...",
+                    "steps": ANALYSIS_STEPS,
+                }
+                need_worker = True
+            else:
+                _analysis_queue.append(item)
+                worker_alive = (
+                    _analysis_worker_thread is not None
+                    and getattr(_analysis_worker_thread, "is_alive", lambda: True)()
+                )
+                if not worker_alive:
+                    need_worker = True
+
+        if need_worker:
+            worker = threading.Thread(target=_drain_analysis_queue, name="analysis-queue-worker", daemon=True)
+            _analysis_worker_thread = worker
+            worker.start()
+
+    return enqueued, skipped
 
 
 def _parse_local_json_request(forbidden_message, allow_empty=False):
@@ -1358,39 +1609,119 @@ def _parse_local_json_request(forbidden_message, allow_empty=False):
     return payload, None
 
 
+def _resolve_scope(raw_scope, symbol):
+    scope = str(raw_scope or "official").strip().lower()
+    if scope == "auto":
+        return market_session_status(symbol)["recommended_scope"]
+    if scope in ("official", "intraday"):
+        return scope
+    return None
+
+
 @app.route("/api/analysis-job", methods=["GET", "POST"])
 def api_analysis_job():
-    global _analysis_job
     if request.method == "GET":
         with _analysis_job_lock:
-            return jsonify(dict(_analysis_job))
+            return jsonify(_analysis_job_snapshot())
     payload, error_response = _parse_local_json_request("분석 시작은 이 컴퓨터에서만 가능합니다.")
     if error_response:
         return error_response
-    name = str(payload.get("name") or "").strip()[:100]
+
     mode = payload.get("mode")
+    if mode not in ("simple", "professional"):
+        return jsonify({"error": "분석 모드는 simple 또는 professional이어야 합니다."}), 400
+
+    # 1) 관심종목 일괄 분석 또는 다중 항목 큐 등록
+    if payload.get("all_watchlist") or isinstance(payload.get("items"), list):
+        raw_scope = payload.get("scope", "auto")
+        if str(raw_scope).strip().lower() not in ("official", "intraday", "auto"):
+            return jsonify({"error": "분석 유형은 official, intraday, auto 중 하나여야 합니다."}), 400
+        raw_items = []
+        if payload.get("all_watchlist"):
+            conn = get_connection()
+            try:
+                wl = _load_watchlist(conn)
+            finally:
+                conn.close()
+            raw_items = [{"name": n, "symbol": m["symbol"]} for n, m in wl.items()]
+        else:
+            raw_items = payload.get("items") or []
+        validated = []
+        for entry in raw_items[:30]:
+            if not isinstance(entry, dict):
+                continue
+            item_name = str(entry.get("name") or "").strip()[:100]
+            item_sym = str(entry.get("symbol") or "").strip().upper()
+            if not item_sym and item_name in WATCHLIST:
+                item_sym = WATCHLIST[item_name]["symbol"]
+            if not item_name or not item_sym or not SYMBOL_PATTERN.fullmatch(item_sym):
+                continue
+            resolved_scope = _resolve_scope(entry.get("scope", raw_scope), item_sym)
+            if not resolved_scope:
+                continue
+            validated.append({"name": item_name, "symbol": item_sym, "mode": mode, "scope": resolved_scope})
+        if not validated:
+            return jsonify({"error": "큐에 등록할 유효한 종목이 없습니다."}), 400
+        try:
+            enqueued, skipped = _enqueue_analysis_items(validated)
+        except Exception as exc:
+            return jsonify({"error": f"일괄 분석 시작 실패: {exc}"}), 500
+        with _analysis_job_lock:
+            snap = _analysis_job_snapshot()
+        return jsonify({**snap, "enqueued": enqueued, "skipped": skipped}), 202
+
+    # 2) 단일 종목 분석 (진행 중이면 대기열에 등록, 같은 종목 중복이면 409)
+    name = str(payload.get("name") or "").strip()[:100]
     raw_symbol = str(payload.get("symbol") or "").strip().upper()
     if not raw_symbol and name in WATCHLIST:
         raw_symbol = WATCHLIST[name]["symbol"]
-    if not name or not raw_symbol or not SYMBOL_PATTERN.fullmatch(raw_symbol) or mode not in ("simple", "professional"):
-        return jsonify({"error": "유효한 종목명·심볼 또는 분석 모드가 필요합니다."}), 400
-    with _analysis_job_lock:
-        if _analysis_job["status"] == "running":
-            return jsonify({"error": "다른 분석이 진행 중입니다.", **_analysis_job}), 409
-        _analysis_job = {
-            "status": "running", "name": name, "symbol": raw_symbol, "mode": mode,
-            "message": f"{name}({raw_symbol}) 분석 프로세스를 시작하는 중...",
-            "step_index": 0, "total_steps": len(ANALYSIS_STEPS),
-            "step_label": "분석 프로세스 시작 중...", "steps": ANALYSIS_STEPS,
-        }
+    if not name or not raw_symbol or not SYMBOL_PATTERN.fullmatch(raw_symbol):
+        return jsonify({"error": "유효한 종목명·심볼이 필요합니다."}), 400
+    resolved_scope = _resolve_scope(payload.get("scope", "official"), raw_symbol)
+    if not resolved_scope:
+        return jsonify({"error": "분석 유형은 official, intraday, auto 중 하나여야 합니다."}), 400
+
     try:
-        threading.Thread(target=_run_analysis_job, args=(name, raw_symbol, mode), daemon=True).start()
+        enqueued, skipped = _enqueue_analysis_items([
+            {"name": name, "symbol": raw_symbol, "mode": mode, "scope": resolved_scope}
+        ])
     except Exception as exc:
         with _analysis_job_lock:
             _analysis_job["status"] = "failed"
             _analysis_job["message"] = f"분석 작업 시작 실패: {exc}"
-        return jsonify(dict(_analysis_job)), 500
-    return jsonify(dict(_analysis_job)), 202
+            snap = _analysis_job_snapshot()
+        return jsonify(snap), 500
+
+    with _analysis_job_lock:
+        snap = _analysis_job_snapshot()
+    if enqueued == 0 and skipped > 0:
+        return jsonify({"error": f"{name}({raw_symbol})은(는) 이미 실행 중이거나 대기열에 등록되어 있습니다.", **snap}), 409
+    return jsonify({**snap, "queued": snap.get("symbol") != raw_symbol, "enqueued": enqueued}), 202
+
+
+@app.route("/api/analysis-job/queue", methods=["DELETE"])
+def api_analysis_queue_clear():
+    """대기열의 미실행 항목 전체 또는 특정 심볼을 취소합니다."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"error": "대기열 취소는 로컬 환경에서만 가능합니다."}), 403
+    target_symbol = str(request.args.get("symbol") or "").strip().upper()
+    with _analysis_job_lock:
+        before = len(_analysis_queue)
+        if target_symbol:
+            _analysis_queue[:] = [item for item in _analysis_queue if item["symbol"] != target_symbol]
+        else:
+            _analysis_queue.clear()
+        removed = before - len(_analysis_queue)
+        snap = _analysis_job_snapshot()
+    return jsonify({**snap, "removed": removed})
+
+
+@app.route("/api/market-session/<string:symbol>")
+def api_market_session(symbol):
+    symbol = symbol.strip().upper()
+    if not SYMBOL_PATTERN.fullmatch(symbol):
+        return jsonify({"error": "올바른 종목 코드가 필요합니다."}), 400
+    return jsonify(market_session_status(symbol))
 
 
 # ---------------------------------------------------------------------------
@@ -1519,6 +1850,7 @@ def api_paper_order():
     name = str(payload.get("name") or symbol).strip()[:100]
     side = str(payload.get("side") or "").strip().lower()
     quantity = payload.get("quantity")
+    memo = str(payload.get("memo") or "").strip()[:200]
     currency = str(payload.get("currency") or _currency_for_symbol(symbol)).strip().upper()[:8]
     if not symbol or not SYMBOL_PATTERN.fullmatch(symbol):
         return jsonify({"error": "올바른 종목 코드가 필요합니다."}), 400
@@ -1533,6 +1865,8 @@ def api_paper_order():
     with _paper_order_lock:
         connection = get_connection()
         try:
+            ai_persona = _latest_persona_map(connection).get(name) or {}
+            ai_score = ai_persona.get("score")
             trade = paper_trading.execute_order(
                 connection,
                 symbol=symbol,
@@ -1542,6 +1876,8 @@ def api_paper_order():
                 price=price,
                 currency=currency,
                 fx_rates=fx_rates,
+                memo=memo,
+                ai_score=ai_score,
             )
             _register_dynamic_stock(name, symbol, currency, "")
             with _cache_lock:
@@ -1557,6 +1893,66 @@ def api_paper_order():
             return jsonify({"trade": trade, "portfolio": portfolio}), 201
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        finally:
+            connection.close()
+
+
+@app.route("/api/paper/pending-order", methods=["POST"])
+def api_paper_pending_order():
+    """지정가 매수 · 목표가 익절 · 손절 예약 주문을 등록합니다."""
+    payload, error_response = _parse_local_json_request("예약 주문은 로컬 환경에서만 가능합니다.")
+    if error_response:
+        return error_response
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    name = str(payload.get("name") or symbol).strip()[:100]
+    trigger_type = str(payload.get("trigger_type") or "").strip().lower()
+    target_price = payload.get("target_price")
+    quantity = payload.get("quantity")
+    memo = str(payload.get("memo") or "").strip()[:200]
+    currency = str(payload.get("currency") or _currency_for_symbol(symbol)).strip().upper()[:8]
+    if not symbol or not SYMBOL_PATTERN.fullmatch(symbol):
+        return jsonify({"error": "올바른 종목 코드가 필요합니다."}), 400
+
+    with _paper_order_lock:
+        connection = get_connection()
+        try:
+            order = paper_trading.create_pending_order(
+                connection,
+                symbol=symbol,
+                name=name,
+                trigger_type=trigger_type,
+                target_price=target_price,
+                quantity=quantity,
+                currency=currency,
+                memo=memo,
+            )
+            _register_dynamic_stock(name, symbol, currency, "")
+            with _cache_lock:
+                live_prices = {s: q["price"] for s, q in _price_cache.items() if q.get("price") is not None}
+            fx_rates = _get_fx_rates_for({currency, "USD"})
+            portfolio = paper_trading.get_portfolio_summary(connection, live_prices, fx_rates=fx_rates)
+            return jsonify({"order": order, "portfolio": portfolio}), 201
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            connection.close()
+
+
+@app.route("/api/paper/pending-order/<int:order_id>", methods=["DELETE"])
+def api_paper_pending_order_cancel(order_id):
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"error": "예약 주문 취소는 로컬 환경에서만 가능합니다."}), 403
+    with _paper_order_lock:
+        connection = get_connection()
+        try:
+            ok = paper_trading.cancel_pending_order(connection, order_id)
+            if not ok:
+                return jsonify({"error": "취소할 대기 주문이 없습니다."}), 404
+            with _cache_lock:
+                live_prices = {s: q["price"] for s, q in _price_cache.items() if q.get("price") is not None}
+            fx_rates = _get_fx_rates_for({"USD"})
+            portfolio = paper_trading.get_portfolio_summary(connection, live_prices, fx_rates=fx_rates)
+            return jsonify({"cancelled": order_id, "portfolio": portfolio})
         finally:
             connection.close()
 
@@ -1593,7 +1989,7 @@ def api_live_watchlist():
         return jsonify(
             {
                 "stocks": [
-                    _stock_payload(name, analyses.get(name), personas.get(name))
+                    _stock_payload(name, analyses.get(name), personas.get(name), include_validation=False)
                     for name in WATCHLIST
                 ],
                 "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1666,6 +2062,10 @@ def api_live_candles(symbol):
         }
         with _cache_lock:
             _candle_cache[cache_key] = {"saved_at": time.time(), "payload": payload}
+            if interval == "1d":
+                spark_vals = [round(float(c["c"]), 4) for c in candles[-14:] if c.get("c") is not None]
+                if len(spark_vals) >= 2:
+                    _sparkline_cache[symbol] = {"values": spark_vals, "fetched_at": time.time()}
         return jsonify(payload)
     except Exception as exc:
         app.logger.exception("캔들 데이터 조회 실패")

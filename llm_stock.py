@@ -44,10 +44,14 @@ class MarketAgentSimulator:
         if analysis_mode not in ("simple", "professional"):
             raise ValueError("LLM_ANALYSIS_MODE는 simple 또는 professional이어야 합니다.")
         self.analysis_mode = analysis_mode
+        self.analysis_scope = "official"
         self.nvidia_model = nvidia_model
         self.nvidia_token = os.environ.get("NVIDIA_TOKEN", "").strip()
         self.nvidia_url = "https://integrate.api.nvidia.com/v1/chat/completions"
+        self.nvidia_enable_thinking = os.environ.get("NVIDIA_ENABLE_THINKING", "false").strip().lower() in ("1", "true", "yes", "on")
         self.last_error = ""
+        self.retry_hint = ""
+        self.auth_error = False
         if analysis_mode == "professional" and not self.nvidia_token:
             raise ValueError("전문 분석에는 .env의 NVIDIA_TOKEN이 필요합니다.")
         self.request_timeout = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "600"))
@@ -63,7 +67,7 @@ class MarketAgentSimulator:
         "JSON 객체 하나만 출력하세요. 필수 키는 summary, evidence, risks, judgment, source_ids, action, score입니다. "
         "앞의 네 필드는 빈 문자열이 아닌 한국어 문자열, source_ids는 근거 기사 ID 문자열 배열, "
         "action은 buy, sell, hold 중 하나이며 score 구간과 일치해야 합니다. "
-        "judgment에는 판단 이유만 쓰고 매수·매도·관망이라는 단어를 쓰지 마세요. "
+        "judgment에는 판단 이유만 쓰고 '매수', '매도', '관망', 'buy', 'sell', 'hold' 단어는 부정형·예시 포함 절대 쓰지 마세요(대신 '상승 우세', '하락 압력', '중립 유지', '진입 보류' 등 사용). "
         "score는 -1~1의 숫자입니다. 관련 기사가 없거나 기사 자료가 없으면 source_ids는 빈 배열입니다.\n"
     )
 
@@ -85,6 +89,10 @@ class MarketAgentSimulator:
 
     def _run_persona(self, persona, instructions, context, model, max_chars):
         """역할별 자료만 넣고 공통 형식은 한 곳에서 구성합니다."""
+        retry_hint = getattr(self, "retry_hint", "")
+        if retry_hint:
+            instructions = f"{instructions} {retry_hint}"
+            self.retry_hint = ""
         if self.analysis_mode == "professional":
             return self._send_nvidia_request(persona, instructions, context, max_chars)
         messages = [
@@ -95,8 +103,9 @@ class MarketAgentSimulator:
         return self._send_request(persona, messages, model_name=model)
 
     def _send_nvidia_request(self, persona, instructions, context, max_chars):
-        """NVIDIA 무료 시험 엔드포인트에 역할별 자료를 보냅니다(429/5xx 백오프·빈 응답 폴백 포함)."""
+        """NVIDIA 무료 시험 엔드포인트에 역할별 자료를 보냅니다(429/5xx 백오프·잘림/빈 응답 폴백 포함)."""
         self.last_error = ""
+        self.auth_error = False
         base_messages = [
             {"role": "system", "content": (
                 f"당신은 {persona}입니다. 한국어로 답하세요. "
@@ -104,16 +113,19 @@ class MarketAgentSimulator:
                 f"{self._length_rule(max_chars)}")},
             {"role": "user", "content": context},
         ]
-        # 1차: thinking(low_effort), 만약 thinking이 max_tokens를 다 써서 content가 비면 thinking 끄고 즉시 재시도
-        thinking_modes = (True, False)
+        # 기본은 비추론 빠른 응답(direct). NVIDIA_ENABLE_THINKING=true 설정 시 추론 우선 + 잘림/빈 응답 시 direct 폴백.
+        thinking_modes = (True, False) if getattr(self, "nvidia_enable_thinking", False) else (False,)
         for attempt_idx, use_thinking in enumerate(thinking_modes):
             payload = {
                 "model": self.nvidia_model,
                 "messages": base_messages,
-                "temperature": 0.7 if not use_thinking else 1.0,
-                "top_p": 0.95,
-                "max_tokens": 4096,
-                "chat_template_kwargs": {"enable_thinking": use_thinking, "low_effort": True},
+                "temperature": 0.4 if not use_thinking else 0.8,
+                "top_p": 0.9,
+                "max_tokens": 8192 if use_thinking else 4096,
+                "chat_template_kwargs": (
+                    {"enable_thinking": True, "low_effort": True}
+                    if use_thinking else {"enable_thinking": False}
+                ),
                 "stream": False,
             }
             for retry in range(2):
@@ -138,16 +150,29 @@ class MarketAgentSimulator:
                     finish_reason = choice.get("finish_reason", "")
                     content = (message.get("content") or "").strip()
                     print(f"      ✅ {persona} 응답 수신 ({time.monotonic() - started:.1f}초, {len(content)}자, finish={finish_reason})")
-                    if content:
+                    if content and finish_reason != "length":
                         return content
-                    self.last_error = f"NVIDIA 빈 응답 (finish_reason={finish_reason})"
-                    print(f"      ⚠️ NVIDIA {persona} 빈 content (finish_reason={finish_reason})"
-                          + (" → thinking 비활성화 후 재시도" if attempt_idx == 0 else ""))
+                    if content and attempt_idx > 0:
+                        return content
+                    reason_tag = "길이 초과 잘림" if finish_reason == "length" else "빈 content"
+                    self.last_error = f"NVIDIA {reason_tag} (finish_reason={finish_reason})"
+                    print(f"      ⚠️ NVIDIA {persona} {reason_tag} (finish_reason={finish_reason})"
+                          + (" → thinking 비활성화(direct) 후 즉시 재시도" if attempt_idx == 0 else ""))
                     break
                 except requests.exceptions.RequestException as exc:
-                    status = getattr(getattr(exc, "response", None), "status_code", None)
-                    self.last_error = f"NVIDIA HTTP {status}" if status else f"NVIDIA 통신 오류: {exc}"
-                    print(f"      ❌ NVIDIA {persona} 요청 실패: HTTP {status}" if status else
+                    resp = getattr(exc, "response", None)
+                    status = getattr(resp, "status_code", None)
+                    detail = ""
+                    if resp is not None:
+                        try:
+                            detail = str((resp.json() or {}).get("detail") or (resp.json() or {}).get("message") or "")[:120]
+                        except Exception:
+                            detail = ""
+                    if status in (401, 403):
+                        self.auth_error = True
+                    suffix = f" ({detail})" if detail else ""
+                    self.last_error = f"NVIDIA HTTP {status}{suffix}" if status else f"NVIDIA 통신 오류: {exc}"
+                    print(f"      ❌ NVIDIA {persona} 요청 실패: HTTP {status}{suffix}" if status else
                           f"      ❌ NVIDIA {persona} 통신 오류: {exc}")
                     return None
                 except (KeyError, IndexError, TypeError, ValueError) as exc:
@@ -157,24 +182,38 @@ class MarketAgentSimulator:
         return None
 
     def run_stock_expert(self, ticker_name, current_price_desc, prediction_info):
+        intraday_rule = (
+            " 현재 장중 참고 분석입니다. 전일 확정 종가 기반 ML 예측과 실시간 장중 가격·시가 갭·VWAP·거래량 배수·지지/저항 거리를 대조해 "
+            "지금 추격 구간인지, 지지선/눌림 확인 구간인지, 변동성 경계 구간인지와 장중 핵심 가격대(돌파/이탈 기준선)를 evidence와 judgment에 구체적으로 제시하세요. "
+            if getattr(self, "analysis_scope", "official") == "intraday"
+            else ""
+        )
         return self._run_persona(
             "주식전문가",
             "가격과 예측은 evidence에, 검증과 위험은 risks에 쓰세요. "
             "실제 가격과 T+1/T+4/T+7 예측을 구분하세요. "
             "naive보다 못한 모델은 신중하게 해석하고 두 모델의 일치를 독립 검증으로 보지 마세요. "
-            "RSI 중립을 반등으로 단정하거나 제공되지 않은 지지선·목표가를 만들지 마세요.",
+            "RSI 중립을 반등으로 단정하거나 제공되지 않은 지지선·목표가를 만들지 마세요."
+            + intraday_rule,
             f"종목: {ticker_name}\n가격 정보:\n{current_price_desc}\nML 예측·검증 요약:\n{prediction_info}",
             self.expert_model, 1200,
         )
 
     def run_news_expert(self, ticker_name, combined_news):
+        intraday_rule = (
+            " 현재 장중 참고 분석이므로 오늘 장중 움직임을 설명하는 직접 촉매(실적·공시·수급·규제)가 실제로 있는지, "
+            "아니면 재료 없는 단기 수급 변동인지 구분해 설명하세요. "
+            if getattr(self, "analysis_scope", "official") == "intraday"
+            else ""
+        )
         return self._run_persona(
             "뉴스기업전문가",
             "근거로 사용한 기사 ID를 source_ids에 넣으세요. "
             "방향성 판단에는 기사 ID가 필수이며 기사 근거가 없으면 action은 hold입니다. "
             "기사의 언론사·게시일과 본문/요약/제목 여부를 확인하고 단기 영향과 장기 기대를 구분하세요. "
             "제목만 있으면 제목 기준임을 밝히고 협상과 계약 완료를 구분하세요. "
-            "같은 사건을 중복 호재로 세지 말고 제공되지 않은 재무 수치를 만들지 마세요.",
+            "같은 사건을 중복 호재로 세지 말고 제공되지 않은 재무 수치를 만들지 마세요."
+            + intraday_rule,
             f"종목: {ticker_name}\n수집 뉴스:\n{combined_news or '조건에 맞는 뉴스 없음. 뉴스 근거 부족.'}",
             self.expert_model, 1200,
         )
@@ -182,12 +221,20 @@ class MarketAgentSimulator:
     def run_final_decision_maker(self, ticker_name, stock_opinion, stock_score, news_opinion, news_score):
         def score_text(score):
             return f"{score:+.2f}" if score is not None else "분석 실패"
+        intraday_rule = (
+            " 현재 장중 참고 분석(사후 평가 제외)입니다. 장중 즉시 판단에 도움이 되도록 "
+            "핵심 가격대(지지/저항/VWAP 기준), 무리한 추격 경계 여부, 분할 접근 또는 장 마감 확정 후 재확인 조건 등 "
+            "구체적 대응 포인트를 judgment와 risks에 명확히 적으세요. "
+            if getattr(self, "analysis_scope", "official") == "intraday"
+            else ""
+        )
         return self._run_persona(
             "최종결정자",
             "두 전문가 의견만 종합하세요. evidence에는 ML 검증 결과와 기사에서 확인된 사실을 구분하고 risks에는 근거 충돌, 반대 시나리오(반론), 예측 구간 폭·실적일 임박, 제목만 확보한 경우, 표본 부족을 명시하세요. 점수를 단순 평균하지 말고 근거와 한계를 평가하세요. "
             "분석 실패를 중립 의견으로 취급하거나 원문을 직접 확인한 것처럼 쓰지 마세요. "
             "전문가 분석이 실패하거나 인용된 기사가 없으면 action은 hold입니다. "
-            "제공된 기사 ID만 근거에 사용하고 source_ids에 넣으세요.",
+            "제공된 기사 ID만 근거에 사용하고 source_ids에 넣으세요."
+            + intraday_rule,
             f"종목: {ticker_name}\n주식전문가 ({score_text(stock_score)}):\n{stock_opinion}\n"
             f"뉴스기업전문가 ({score_text(news_score)}):\n{news_opinion}",
             self.decision_model, 1200,
@@ -499,6 +546,33 @@ class StockAIAgentV4(StockAIAgentV3):
             f"- RSI: {rsi:.2f} ({trend})",
             f"- 최근 5영업일 종가 추이: {', '.join(map(price, df['Close'].tail(5)))}",
         ]
+        snap = data.get("intraday_snapshot")
+        if data.get("analysis_scope") == "intraday" and isinstance(snap, dict):
+            snap_parts = [
+                f"실시간 현재가 {price(snap['live_price'])} (전일종가 대비 {snap.get('day_change_pct', 0):+.2f}%)"
+            ]
+            if snap.get("day_open") is not None:
+                snap_parts.append(f"시가 {price(snap['day_open'])} (갭 {snap.get('gap_pct', 0):+.2f}%)")
+            if snap.get("day_low") is not None and snap.get("day_high") is not None:
+                pos_txt = f", 일중위치 {snap['intraday_pos_pct']:.0f}%" if snap.get("intraday_pos_pct") is not None else ""
+                snap_parts.append(f"당일 범위 {price(snap['day_low'])}~{price(snap['day_high'])}{pos_txt}")
+            if snap.get("vwap") is not None:
+                snap_parts.append(f"VWAP {price(snap['vwap'])} (괴리 {snap.get('vwap_gap_pct', 0):+.2f}%)")
+            if snap.get("volume_ratio_20d") is not None:
+                snap_parts.append(f"거래량 20일평균 대비 {snap['volume_ratio_20d']:.2f}배")
+            if snap.get("vs_support_pct") is not None and snap.get("vs_resistance_pct") is not None:
+                snap_parts.append(f"20일 지지 대비 {snap['vs_support_pct']:+.2f}%, 저항 대비 {snap['vs_resistance_pct']:+.2f}%")
+            current_lines.append("- [실시간 장중 스냅샷(" + str(snap.get("snapshot_time", "")) + ")]: " + " | ".join(snap_parts))
+            if snap.get("tactical_cues"):
+                current_lines.append("- [장중 체크포인트]: " + " / ".join(snap["tactical_cues"]))
+            anc = snap.get("anchored_forecast")
+            if isinstance(anc, dict):
+                anc_parts = [
+                    f"{k}: 현재가 기준 참고 {price(v['live_anchored_price'])} ({v['expected_return_pct']:+.2f}%)"
+                    for k, v in anc.items() if isinstance(v, dict) and v.get("live_anchored_price") is not None
+                ]
+                if anc_parts:
+                    current_lines.append("- [현재가 연동 참고 기대치]: " + ", ".join(anc_parts))
         fund = data.get("fundamentals")
         if isinstance(fund, dict):
             fund_parts = []
@@ -532,6 +606,7 @@ class StockAIAgentV4(StockAIAgentV3):
         for label, key, metric_key in (
             ("LSTM", "preds", "lstm_metrics"),
             ("TabPFN", "tabpfn_preds", "tabpfn_metrics"),
+            ("앙상블(OOS 가중)", "ensemble_preds", "ensemble_metrics"),
         ):
             values = data.get(key)
             metrics_obj = data.get(metric_key) or {}
@@ -548,7 +623,8 @@ class StockAIAgentV4(StockAIAgentV3):
                     )
                     parts.append(f"{h_key}({data[f'target_t{horizon}']}) {price(value)}{band}")
                 predictions.append(f"{label} 예측가: " + ", ".join(parts))
-            validation.append(self.format_validation_for_llm(label, data.get(metric_key)))
+            if label != "앙상블(OOS 가중)":
+                validation.append(self.format_validation_for_llm(label, data.get(metric_key)))
         prediction_info = "\n".join(predictions) + "\n\n모델 검증 결과:\n" + "\n".join(validation)
 
         lstm_m = data.get("lstm_metrics") or {}
@@ -602,7 +678,12 @@ class StockAIAgentV4(StockAIAgentV3):
 
     def _discuss_stock(self, name, data):
         """각 답변은 다음 단계 전에 저장하며, 최종결정자에는 의견만 전달합니다."""
+        scope = data.get("analysis_scope") or getattr(self, "analysis_scope", "official")
+        self.simulator.analysis_scope = scope
+
         def ensure_fresh():
+            if scope == "intraday":
+                return
             valid, reason = forecast_validity(data['data_date'], data['target_t1'], data['symbol'])
             if not valid:
                 raise ValueError(f'LLM 분석 중단: {reason}')
@@ -622,6 +703,7 @@ class StockAIAgentV4(StockAIAgentV3):
                  require_hold=False, require_source=False):
             print(f"   ▶️ [호출] {persona} 에이전트 요청 송신 중...")
             raw = None
+            self.simulator.retry_hint = ""
             for attempt in range(2):
                 ensure_fresh()
                 raw = request(*args)
@@ -632,8 +714,16 @@ class StockAIAgentV4(StockAIAgentV3):
                 if score is not None:
                     citations[persona] = set(json.loads(raw)["source_ids"])
                     break
+                if getattr(self.simulator, "auth_error", False):
+                    print(f"      ⛔ {persona} API 인증 실패(401/403) → 불필요한 재시도를 중단합니다.")
+                    break
                 if attempt == 0:
-                    print(f"      ⚠️ {persona} 응답 실패: {opinion}. 한 번 재시도합니다.")
+                    self.simulator.retry_hint = (
+                        f"[직전 응답 검증 실패 사유: {opinion}] "
+                        "위 오류를 반드시 고쳐서 규칙을 완벽히 지킨 JSON 객체 하나만 다시 출력하세요."
+                    )
+                    print(f"      ⚠️ {persona} 응답 실패: {opinion}. 오류 사유를 전달해 한 번 재시도합니다.")
+            self.simulator.retry_hint = ""
             status = None
             if persona == "최종결정자":
                 status = "failed" if score is None else "partial" if prior_failed else "complete"
@@ -678,8 +768,10 @@ class StockAIAgentV4(StockAIAgentV3):
         print(f"\n🔮 전체 기간 RSI 전략 (비용 미반영, ML OOS와 기간·조건 다름): 수익률 {data['bt_ret']:.2f}% | "
               f"Sharpe {data['sharpe']:.2f} | MDD {data['mdd']:.2f}%\n{'=' * 65}\n")
 
-    def run(self, name=None, symbol=None):
+    def run(self, name=None, symbol=None, scope="official"):
         """ML 분석 후 종목별 토론과 결과 출력을 진행합니다."""
+        self.analysis_scope = scope if scope in ("official", "intraday") else "official"
+        self.simulator.analysis_scope = self.analysis_scope
         if name is not None or symbol is not None:
             resolved_symbol = (symbol or "").strip().upper()
             if name and name in self.tickers:
@@ -722,6 +814,8 @@ if __name__ == "__main__":
             _stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="종목별 LLM 분석")
     parser.add_argument("--mode", choices=("simple", "professional"))
+    parser.add_argument("--scope", choices=("official", "intraday"), default="official",
+                        help="분석 유형: official(장마감 공식 예측) 또는 intraday(장중 참고 브리핑)")
     parser.add_argument("--name", help="분석할 종목명; 생략하면 등록된 종목 전체")
     parser.add_argument("--symbol", help="직접 분석할 티커 심볼 (예: 000660.KS, AAPL)")
     args = parser.parse_args()
@@ -733,6 +827,6 @@ if __name__ == "__main__":
             parser.error("1 또는 2를 입력하세요.")
         os.environ["LLM_ANALYSIS_MODE"] = "professional" if choice == "2" else "simple"
     agent = StockAIAgentV4()
-    agent.run(args.name, symbol=args.symbol)
+    agent.run(args.name, symbol=args.symbol, scope=args.scope)
     from cleanup_history import maintain_history
     maintain_history(agent.db_path)

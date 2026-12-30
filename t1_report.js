@@ -34,6 +34,7 @@
     // ── 1) OOS 전략별 누적 수익률 곡선(Equity Curve) & 낙폭(Drawdown) 비교 차트 ──
     if (sharedBt?.strategies && sharedBt?.dates && typeof Chart !== "undefined") {
       const stratMeta = [
+        ["ensemble", "앙상블(OOS 가중)", "#00e5a0", false],
         ["lstm", "LSTM 전략", "#00d4ff", false],
         ["tabpfn", "TabPFN 전략", "#9d6fff", false],
         ["rsi", "RSI 전략", "#f5c518", true],

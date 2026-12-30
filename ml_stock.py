@@ -191,6 +191,25 @@ class StockAIAgentV3:
     LSTM_MC_SAMPLES = 30
     WALK_FORWARD_FOLDS = 3
 
+    SEMICONDUCTOR_SYMBOLS = {
+        "005930.KS", "000660.KS", "042700.KS",
+        "NVDA", "INTC", "AMD", "TSM", "AVGO", "QCOM", "MU",
+        "ASML", "TXN", "AMAT", "LRCX", "KLAC", "ARM", "MRVL",
+    }
+    SECTOR_BENCHMARK_MAP = {
+        "Technology": ("QQQ", "QQQ 기술주"),
+        "Financial Services": ("XLF", "XLF 금융"),
+        "Healthcare": ("XLV", "XLV 헬스케어"),
+        "Consumer Cyclical": ("XLY", "XLY 경기소비재"),
+        "Consumer Defensive": ("XLP", "XLP 필수소비재"),
+        "Energy": ("XLE", "XLE 에너지"),
+        "Industrials": ("XLI", "XLI 산업재"),
+        "Communication Services": ("XLC", "XLC 커뮤니케이션"),
+        "Utilities": ("XLU", "XLU 유틸리티"),
+        "Basic Materials": ("XLB", "XLB 소재"),
+        "Real Estate": ("XLRE", "XLRE 리츠"),
+    }
+
     def __init__(self):
         self.tickers = {
             "삼성전자": "005930.KS",
@@ -201,6 +220,7 @@ class StockAIAgentV3:
             # "알파벳": "GOOGL",
             # "브로드컴": "AVGO",
         }
+        self.analysis_scope = "official"
         self.db_path = DB_PATH
         self._init_analysis_db()
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -262,6 +282,12 @@ class StockAIAgentV3:
                 "lstm_metrics_json": "TEXT",
                 "tabpfn_metrics_json": "TEXT",
                 "fundamentals_json": "TEXT",
+                "analysis_scope": "TEXT",
+                "intraday_snapshot_json": "TEXT",
+                "sector_benchmark_json": "TEXT",
+                "ensemble_t1": "REAL",
+                "ensemble_t4": "REAL",
+                "ensemble_t7": "REAL",
             }
             for column, column_type in new_columns.items():
                 if column not in columns:
@@ -281,9 +307,17 @@ class StockAIAgentV3:
             float(value) if value is not None else None
             for value in tabpfn_predictions
         ]
+        ensemble_predictions = result.get("ensemble_preds") or [None, None, None]
+        ensemble_predictions = [
+            float(value) if value is not None else None
+            for value in ensemble_predictions
+        ]
         recent = df.tail(20)
         volatility = float(df["Close"].pct_change().std() * np.sqrt(252) * 100)
         risk_score = min(10, max(1, int(round(volatility / 5))))
+        bench_col = "SECTOR_INDEX" if "SECTOR_INDEX" in df.columns else ("SOX_Index" if "SOX_Index" in df.columns else None)
+        sox_value = float(df[bench_col].iloc[-1]) if bench_col else None
+        analysis_scope = result.get("analysis_scope") or "official"
 
         saved_at = datetime.now(timezone.utc)
         values = (
@@ -296,7 +330,7 @@ class StockAIAgentV3:
             float(recent["Low"].min()),
             float(recent["High"].max()),
             float(df["USD_KRW"].iloc[-1]),
-            float(df["SOX_Index"].iloc[-1]),
+            sox_value,
             min(predictions),
             max(predictions),
             predictions[0],
@@ -305,6 +339,9 @@ class StockAIAgentV3:
             tabpfn_predictions[0],
             tabpfn_predictions[1],
             tabpfn_predictions[2],
+            ensemble_predictions[0],
+            ensemble_predictions[1],
+            ensemble_predictions[2],
             json.dumps(result["lstm_metrics"], ensure_ascii=False),
             json.dumps(result.get("tabpfn_metrics"), ensure_ascii=False)
             if result.get("tabpfn_metrics") is not None else None,
@@ -314,6 +351,11 @@ class StockAIAgentV3:
             json.dumps(result.get("news_sources", []), ensure_ascii=False),
             json.dumps(result.get("fundamentals"), ensure_ascii=False)
             if result.get("fundamentals") is not None else None,
+            analysis_scope,
+            json.dumps(result.get("intraday_snapshot"), ensure_ascii=False)
+            if result.get("intraday_snapshot") is not None else None,
+            json.dumps(result.get("sector_benchmark"), ensure_ascii=False)
+            if result.get("sector_benchmark") is not None else None,
         )
         with closing(connect_db(self.db_path)) as conn, conn:
             cursor = conn.execute("""
@@ -323,36 +365,229 @@ class StockAIAgentV3:
                     pred_low, pred_high,
                     lstm_t1, lstm_t4, lstm_t7,
                     tabpfn_t1, tabpfn_t4, tabpfn_t7,
+                    ensemble_t1, ensemble_t4, ensemble_t7,
                     lstm_metrics_json, tabpfn_metrics_json, risk_score,
                     data_date, target_t1, target_t4, target_t7, timestamp_utc, news_sources_json,
-                    fundamentals_json
+                    fundamentals_json, analysis_scope, intraday_snapshot_json, sector_benchmark_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, values)
             result["analysis_id"] = cursor.lastrowid
 
+    @classmethod
+    def _resolve_sector_benchmark(cls, symbol: str, fundamentals: dict = None):
+        """종목 섹터·산업군에 맞는 대표 거시/섹터 지수 심볼과 표시명을 반환합니다."""
+        sym = str(symbol or "").upper()
+        industry = str((fundamentals or {}).get("industry") or "").lower()
+        sector = str((fundamentals or {}).get("sector") or "")
+        if sym in cls.SEMICONDUCTOR_SYMBOLS or "semiconductor" in industry:
+            return "^SOX", "SOX 반도체"
+        if sector in cls.SECTOR_BENCHMARK_MAP:
+            return cls.SECTOR_BENCHMARK_MAP[sector]
+        return ("QQQ", "QQQ 기술주") if not sym.endswith((".KS", ".KQ")) else ("^SOX", "SOX 반도체")
+
+    @staticmethod
+    def fetch_intraday_snapshot(symbol: str, df: pd.DataFrame) -> dict:
+        """장중 참고 분석용 실시간 가격·거래량·VWAP·일중 위치 스냅샷을 수집합니다."""
+        prev_close = float(df["Close"].iloc[-1])
+        support = float(df.tail(20)["Low"].min())
+        resistance = float(df.tail(20)["High"].max())
+        ma20 = float(df["Close"].tail(20).mean())
+        avg_vol_20d = float(df["Volume"].tail(20).mean()) if "Volume" in df.columns else 0.0
+
+        live_price = None
+        day_open = day_high = day_low = vwap = None
+        intraday_vol = 0.0
+        snap_time = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            ticker = yf.Ticker(symbol)
+            intraday = ticker.history(period="1d", interval="5m", prepost=True, auto_adjust=True)
+            if intraday is not None and not intraday.empty:
+                closes = intraday["Close"].dropna()
+                if not closes.empty:
+                    live_price = float(closes.iloc[-1])
+                    day_open = float(intraday["Open"].dropna().iloc[0]) if not intraday["Open"].dropna().empty else live_price
+                    day_high = float(intraday["High"].dropna().max()) if not intraday["High"].dropna().empty else live_price
+                    day_low = float(intraday["Low"].dropna().min()) if not intraday["Low"].dropna().empty else live_price
+                    vols = intraday["Volume"].fillna(0.0)
+                    intraday_vol = float(vols.sum())
+                    if intraday_vol > 0:
+                        typical = (intraday["High"] + intraday["Low"] + intraday["Close"]) / 3.0
+                        vwap = float((typical * vols).sum() / intraday_vol)
+                    snap_time = str(intraday.index[-1])[:19]
+            if live_price is None:
+                fi = ticker.fast_info
+                lp = getattr(fi, "last_price", None)
+                if lp is not None and np.isfinite(float(lp)) and float(lp) > 0:
+                    live_price = float(lp)
+        except Exception as exc:
+            print(f"      ⚠️ [{symbol}] 장중 스냅샷 조회 실패: {exc}")
+
+        if live_price is None or live_price <= 0:
+            live_price = prev_close
+
+        day_change_pct = (live_price / prev_close - 1.0) * 100.0 if prev_close > 0 else 0.0
+        gap_pct = (day_open / prev_close - 1.0) * 100.0 if (day_open and prev_close > 0) else 0.0
+        vwap_gap_pct = (live_price / vwap - 1.0) * 100.0 if (vwap and vwap > 0) else None
+        vol_ratio = (intraday_vol / avg_vol_20d) if (avg_vol_20d > 0 and intraday_vol > 0) else None
+        intraday_pos_pct = (
+            (live_price - day_low) / (day_high - day_low) * 100.0
+            if (day_high is not None and day_low is not None and day_high > day_low)
+            else None
+        )
+        vs_support_pct = (live_price / support - 1.0) * 100.0 if support > 0 else None
+        vs_resistance_pct = (live_price / resistance - 1.0) * 100.0 if resistance > 0 else None
+        vs_ma20_pct = (live_price / ma20 - 1.0) * 100.0 if ma20 > 0 else None
+
+        cues = []
+        if vwap_gap_pct is not None:
+            cues.append(f"VWAP 대비 {vwap_gap_pct:+.2f}% ({'상회·수급 우세' if vwap_gap_pct > 0.2 else '하회·매도 우세' if vwap_gap_pct < -0.2 else '균형'})")
+        if vol_ratio is not None:
+            cues.append(f"거래량 20일 평균 대비 {vol_ratio:.2f}배 ({'수급 집중' if vol_ratio >= 1.3 else '보통' if vol_ratio >= 0.5 else '한산'})")
+        if vs_resistance_pct is not None and vs_resistance_pct >= -1.0:
+            cues.append("20일 저항선 근접/돌파 시도 구간 (추격 주의·돌파 안착 확인)")
+        elif vs_support_pct is not None and vs_support_pct <= 1.5:
+            cues.append("20일 지지선 근접 구간 (지지 여부·이탈 리스크 점검)")
+        if abs(gap_pct) >= 2.0:
+            cues.append(f"시가 갭 {gap_pct:+.2f}% 발생 (장중 변동성 확대 유의)")
+
+        return {
+            "snapshot_time": snap_time,
+            "prev_close": round(prev_close, 4),
+            "live_price": round(live_price, 4),
+            "day_open": round(day_open, 4) if day_open is not None else None,
+            "day_high": round(day_high, 4) if day_high is not None else None,
+            "day_low": round(day_low, 4) if day_low is not None else None,
+            "day_change_pct": round(day_change_pct, 2),
+            "gap_pct": round(gap_pct, 2),
+            "vwap": round(vwap, 4) if vwap is not None else None,
+            "vwap_gap_pct": round(vwap_gap_pct, 2) if vwap_gap_pct is not None else None,
+            "intraday_volume": int(intraday_vol) if intraday_vol else 0,
+            "volume_ratio_20d": round(vol_ratio, 2) if vol_ratio is not None else None,
+            "intraday_pos_pct": round(intraday_pos_pct, 1) if intraday_pos_pct is not None else None,
+            "vs_support_pct": round(vs_support_pct, 2) if vs_support_pct is not None else None,
+            "vs_resistance_pct": round(vs_resistance_pct, 2) if vs_resistance_pct is not None else None,
+            "vs_ma20_pct": round(vs_ma20_pct, 2) if vs_ma20_pct is not None else None,
+            "tactical_cues": cues,
+        }
+
+    @classmethod
+    def _compute_ensemble(cls, df, lstm_preds, lstm_metrics, tabpfn_preds, tabpfn_metrics):
+        """OOS walk-forward 역-MAE 가중치로 LSTM·TabPFN 누수 없는 앙상블 예측과 OOS 지표를 생성합니다."""
+        if not lstm_preds or not tabpfn_preds or not lstm_metrics or not tabpfn_metrics:
+            return None, None
+        horizons = ("T+1", "T+4", "T+7")
+        weights = {}
+        ens_preds = []
+        ens_intervals = {}
+        lstm_iv = lstm_metrics.get("prediction_intervals") or {}
+        tp_iv = tabpfn_metrics.get("prediction_intervals") or {}
+
+        for idx, h in enumerate(horizons):
+            l_mae = (lstm_metrics.get("test", {}).get("by_horizon", {}).get(h) or {}).get("mae")
+            t_mae = (tabpfn_metrics.get("test", {}).get("by_horizon", {}).get(h) or {}).get("mae")
+            if l_mae and t_mae and l_mae > 1e-9 and t_mae > 1e-9:
+                raw_w_l = (1.0 / l_mae) / ((1.0 / l_mae) + (1.0 / t_mae))
+                w_l = float(np.clip(raw_w_l, 0.2, 0.8))
+            else:
+                w_l = 0.5
+            w_t = round(1.0 - w_l, 4)
+            w_l = round(w_l, 4)
+            weights[h] = {"lstm": w_l, "tabpfn": w_t}
+            ens_preds.append(float(w_l * lstm_preds[idx] + w_t * tabpfn_preds[idx]))
+
+            if h in lstm_iv and h in tp_iv:
+                ens_intervals[h] = {
+                    "low": float(w_l * lstm_iv[h]["low"] + w_t * tp_iv[h]["low"]),
+                    "mid": float(w_l * lstm_iv[h]["mid"] + w_t * tp_iv[h]["mid"]),
+                    "high": float(w_l * lstm_iv[h]["high"] + w_t * tp_iv[h]["high"]),
+                    "method": "oos_inverse_mae_ensemble",
+                }
+
+        # OOS T+1 앙상블은 누수 방지를 위해 공통 날짜에 대해 단순 50/50 또는 직전 fold 성과 기반(인과적)으로 계산합니다.
+        l_oos = lstm_metrics.get("oos_t1_predictions") or {}
+        t_oos = tabpfn_metrics.get("oos_t1_predictions") or {}
+        common_dates = sorted(set(l_oos) & set(t_oos))
+        ens_oos = {}
+        ens_metrics = {
+            "weights": weights,
+            "method": "oos_inverse_mae",
+            "prediction_intervals": ens_intervals or None,
+        }
+        if common_dates:
+            # 날짜를 3개 구간으로 나눠 이전 구간까지의 실제 오차로만 다음 구간 가중치를 결정(zero lookahead)
+            close_map = {str(d.date()): float(v) for d, v in df["Close"].items()}
+            prev_map = {}
+            date_list = [str(d.date()) for d in df.index]
+            for pos in range(1, len(date_list)):
+                prev_map[date_list[pos]] = close_map[date_list[pos - 1]]
+
+            y_true, y_pred, y_naive = [], [], []
+            cum_l_err, cum_t_err = [], []
+            for d in common_dates:
+                if cum_l_err and cum_t_err and len(cum_l_err) >= 5:
+                    lm = float(np.mean(cum_l_err))
+                    tm = float(np.mean(cum_t_err))
+                    wl = float(np.clip((1.0 / max(lm, 1e-9)) / ((1.0 / max(lm, 1e-9)) + (1.0 / max(tm, 1e-9))), 0.2, 0.8))
+                else:
+                    wl = 0.5
+                pred_val = wl * float(l_oos[d]) + (1.0 - wl) * float(t_oos[d])
+                ens_oos[d] = float(pred_val)
+                if d in close_map and d in prev_map:
+                    actual = close_map[d]
+                    base = prev_map[d]
+                    y_true.append(actual)
+                    y_pred.append(pred_val)
+                    y_naive.append(base)
+                    cum_l_err.append(abs(float(l_oos[d]) - actual))
+                    cum_t_err.append(abs(float(t_oos[d]) - actual))
+
+            ens_metrics["oos_t1_predictions"] = ens_oos
+            if y_true:
+                test_m = cls._regression_metrics(y_true, y_pred, y_naive)
+                naive_m = cls._regression_metrics(y_true, y_naive, y_naive)
+                comp = cls._compare_with_naive(test_m, naive_m)
+                ens_metrics["test"] = {**test_m, "by_horizon": {"T+1": test_m}}
+                ens_metrics["naive_baseline"] = {**naive_m, "by_horizon": {"T+1": naive_m}}
+                ens_metrics["comparison"] = comp
+                ens_metrics["test_samples"] = len(y_true)
+                ens_metrics["meets_baseline"] = bool(comp["beats_naive"])
+                ens_metrics["baseline_warning"] = None if comp["beats_naive"] else "Ensemble T+1 naive baseline 미달"
+
+        return ens_preds, ens_metrics
+
     def _analyze_stock(self, name: str, symbol: str):
         """단일 종목의 모든 ML 계산을 한 번 수행하고 저장합니다."""
-        print(f"[STEP 1/7] [{name}] 주가·거시 데이터 수집 중...")
-        df = self.fetch_data(symbol)
+        scope = getattr(self, "analysis_scope", "official")
+        if scope not in ("official", "intraday"):
+            scope = "official"
+        print(f"[STEP 1/7] [{name}] 주가·거시 데이터 수집 중... ({'장중 참고' if scope == 'intraday' else '공식 장마감'})")
+        fundamentals = self.fetch_fundamentals(symbol)
+        df = self.fetch_data(symbol, fundamentals=fundamentals)
         if df is None or len(df) < 30:
             print(f"⚠️ {name}: 데이터 부족, 건너뜁니다.")
             return None
 
         dates = prediction_dates(df.index[-1], symbol)
-        valid, reason = forecast_validity(dates['data_date'], dates['target_t1'], symbol)
-        if not valid:
-            raise ValueError(f'예측 학습 중단: {reason}')
+        if scope == "official":
+            valid, reason = forecast_validity(dates['data_date'], dates['target_t1'], symbol)
+            if not valid:
+                raise ValueError(f'예측 학습 중단: {reason}')
+        else:
+            print(f"⚡ [{name}] 장중 참고 분석 모드: 확정 일봉({dates['data_date']})으로 ML 학습 + 실시간 장중 스냅샷 결합 (사후평가 제외)")
 
         df = self._enrich_technical_features(df)
         print(f"📅 [{name}] 최신 확정 일봉: {df.index[-1].date()} | 수집 {len(df)}거래일")
         bt_ret, equity = self.backtest(df)
         sharpe, mdd    = self.calculate_performance_metrics(equity)
 
+        intraday_snapshot = self.fetch_intraday_snapshot(symbol, df) if scope == "intraday" else None
+
         print(f"[STEP 2/7] [{name}] 뉴스·기업 펀더멘털 수집 중...")
-        fundamentals = self.fetch_fundamentals(symbol, reference_date=dates["data_date"])
+        if not fundamentals or not fundamentals.get("next_earnings_date"):
+            fundamentals = self.fetch_fundamentals(symbol, reference_date=dates["data_date"])
         titles = self.get_news_titles(name, symbol=symbol)
         news_articles = self.get_financial_news_articles(name, symbol)
         news_sources = [
@@ -383,9 +618,17 @@ class StockAIAgentV3:
 
         print(f"[STEP 4/7] [{name}] TabPFN 학습·검증 및 XAI 분석 중...")
         tabpfn_preds, tabpfn_metrics = self.predict_tabpfn(df)
+        ensemble_preds, ensemble_metrics = self._compute_ensemble(
+            df, preds, lstm_metrics, tabpfn_preds, tabpfn_metrics
+        )
+        if ensemble_metrics:
+            lstm_metrics["ensemble_metrics"] = ensemble_metrics
+
         model_metrics = {"lstm": lstm_metrics}
         if tabpfn_metrics:
             model_metrics["tabpfn"] = tabpfn_metrics
+        if ensemble_metrics and ensemble_metrics.get("oos_t1_predictions"):
+            model_metrics["ensemble"] = ensemble_metrics
         comparison = compare_strategies(
             df, {key: value["oos_t1_predictions"] for key, value in model_metrics.items()}
         )
@@ -403,10 +646,36 @@ class StockAIAgentV3:
         for key, value in comparison["strategies"].items():
             print(f"  {key}: 수익률 {value['return_pct']:.2f}% | Sharpe {value['sharpe']:.2f} | MDD {value['mdd_pct']:.2f}% | 주문 {value['orders']}회")
 
+        # 장중 참고 분석 시 실시간 현재가 기준 앙상블 기대 변동폭 참고치 첨부
+        if intraday_snapshot and intraday_snapshot.get("live_price"):
+            ref_preds = ensemble_preds or preds
+            base_c = float(df["Close"].iloc[-1])
+            lp = float(intraday_snapshot["live_price"])
+            if base_c > 0 and ref_preds:
+                intraday_snapshot["anchored_forecast"] = {
+                    f"T+{h}": {
+                        "close_based_price": round(float(p), 4),
+                        "expected_return_pct": round((float(p) / base_c - 1.0) * 100.0, 2),
+                        "live_anchored_price": round(lp * (float(p) / base_c), 4),
+                    }
+                    for h, p in zip((1, 4, 7), ref_preds)
+                }
+
+        sector_benchmark = {
+            "symbol": df.attrs.get("sector_benchmark_symbol", "^SOX"),
+            "label": df.attrs.get("sector_benchmark_label", "SOX 반도체"),
+            "value": float(df["SECTOR_INDEX"].iloc[-1]) if "SECTOR_INDEX" in df.columns else (
+                float(df["SOX_Index"].iloc[-1]) if "SOX_Index" in df.columns else None
+            ),
+        }
+
         result = {
             **dates,
             "df": df,
             "symbol": symbol,
+            "analysis_scope": scope,
+            "intraday_snapshot": intraday_snapshot,
+            "sector_benchmark": sector_benchmark,
             "bt_ret": bt_ret,
             "sharpe": sharpe,
             "mdd": mdd,
@@ -416,23 +685,27 @@ class StockAIAgentV3:
             "fundamentals": fundamentals,
             "preds": preds,
             "tabpfn_preds": tabpfn_preds,
+            "ensemble_preds": ensemble_preds,
+            "ensemble_metrics": ensemble_metrics,
             "lstm_metrics": lstm_metrics,
             "tabpfn_metrics": tabpfn_metrics,
             "model": None,
             "l_seq": None,
             "baseline_seq": None,
         }
-        valid, reason = forecast_validity(result['data_date'], result['target_t1'], symbol)
-        if not valid:
-            raise ValueError(f'예측 저장 중단: {reason}')
+        if scope == "official":
+            valid, reason = forecast_validity(result['data_date'], result['target_t1'], symbol)
+            if not valid:
+                raise ValueError(f'예측 저장 중단: {reason}')
         self._save_analysis_result(name, result)
-        try:
-            from forecast_tracking import evaluate_all_horizons
-            with closing(connect_db(self.db_path, row_factory=True)) as conn:
-                evaluate_all_horizons(conn, name, unique_targets=True)
-        except Exception as exc:
-            print(f"      ⚠️ [{name}] 이전 예측 실제 종가 자동 갱신 실패: {exc}")
-        print(f"✅ [{name}] ML 분석 및 DB 저장 완료.")
+        if scope == "official":
+            try:
+                from forecast_tracking import evaluate_all_horizons
+                with closing(connect_db(self.db_path, row_factory=True)) as conn:
+                    evaluate_all_horizons(conn, name, unique_targets=True)
+            except Exception as exc:
+                print(f"      ⚠️ [{name}] 이전 예측 실제 종가 자동 갱신 실패: {exc}")
+        print(f"✅ [{name}] ML 분석 및 DB 저장 완료. ({scope})")
         return result
 
     # ── 데이터 수집 ──────────────────────────
@@ -480,6 +753,7 @@ class StockAIAgentV3:
         macro_rules = {
             "USD_KRW": ("America/New_York", clock_time(17, 0)),
             "SOX_Index": ("America/New_York", clock_time(16, 0)),
+            "SECTOR_INDEX": ("America/New_York", clock_time(16, 0)),
             "MARKET_INDEX": (
                 ("Asia/Seoul", clock_time(15, 30))
                 if str(stock_symbol).upper().endswith((".KS", ".KQ"))
@@ -491,7 +765,7 @@ class StockAIAgentV3:
         macro_timezone, macro_close = macro_rules[macro_name]
 
         stock_times = cls._session_close_times_utc(stock_df.index, stock_symbol)
-        if macro_name in ("SOX_Index", "VIX"):
+        if macro_name in ("SOX_Index", "SECTOR_INDEX", "VIX"):
             macro_times = cls._session_close_times_utc(macro_series.index, 'NVDA')
         elif macro_name == "MARKET_INDEX":
             cal_symbol = '005930.KS' if str(stock_symbol).upper().endswith((".KS", ".KQ")) else 'NVDA'
@@ -527,8 +801,8 @@ class StockAIAgentV3:
         )
         return pd.Series(values, index=stock_df.index, name=macro_name)
 
-    def fetch_data(self, symbol: str):
-        """yfinance로 3년치 일봉 + 환율·SOX + 종목 시장별 거시지표(KOSPI/S&P500·VIX·미국채10년)를 수집합니다."""
+    def fetch_data(self, symbol: str, fundamentals: dict = None):
+        """yfinance로 3년치 일봉 + 환율·섹터 대표 지수 + 종목 시장별 거시지표(KOSPI/S&P500·VIX·미국채10년)를 수집합니다."""
         df = yf.download(
             symbol,
             period=self.HISTORY_PERIOD,
@@ -547,22 +821,41 @@ class StockAIAgentV3:
             return None
 
         is_kr = symbol.upper().endswith((".KS", ".KQ"))
-        # 핵심 매크로 데이터 병합 (필수)
-        macros = {"USD_KRW": "KRW=X", "SOX_Index": "^SOX"}
-        for col_name, m_sym in macros.items():
-            m_data = yf.download(
-                m_sym,
+        bench_sym, bench_label = self._resolve_sector_benchmark(symbol, fundamentals)
+
+        # 환율(필수) + 종목 섹터 맞춤 대표 지수 수집
+        fx_data = yf.download(
+            "KRW=X",
+            period=self.HISTORY_PERIOD,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+        )['Close']
+        if isinstance(fx_data, pd.DataFrame):
+            fx_data = fx_data.iloc[:, 0]
+        df["USD_KRW"] = self._merge_confirmed_macro(df, fx_data, symbol, "USD_KRW")
+
+        try:
+            sec_raw = yf.download(
+                bench_sym,
                 period=self.HISTORY_PERIOD,
                 interval="1d",
                 auto_adjust=True,
                 progress=False,
             )['Close']
+            if isinstance(sec_raw, pd.DataFrame):
+                sec_raw = sec_raw.iloc[:, 0]
+            df["SECTOR_INDEX"] = self._merge_confirmed_macro(df, sec_raw, symbol, "SECTOR_INDEX")
+            if bench_sym == "^SOX":
+                df["SOX_Index"] = df["SECTOR_INDEX"]
+        except Exception as exc:
+            print(f"      ⚠️ 섹터 지수({bench_label}/{bench_sym}) 수집 실패, ^SOX 폴백: {exc}")
+            m_data = yf.download("^SOX", period=self.HISTORY_PERIOD, interval="1d", auto_adjust=True, progress=False)['Close']
             if isinstance(m_data, pd.DataFrame):
                 m_data = m_data.iloc[:, 0]
-            # UTC 확정 시각을 기준으로 직전 사용 가능 값만 가져와 미래 누수를 막습니다.
-            df[col_name] = self._merge_confirmed_macro(
-                df, m_data, symbol, col_name
-            )
+            df["SOX_Index"] = self._merge_confirmed_macro(df, m_data, symbol, "SOX_Index")
+            df["SECTOR_INDEX"] = df["SOX_Index"]
+            bench_sym, bench_label = "^SOX", "SOX 반도체"
 
         # 시장 성격별 확장 매크로 병합 (실패 시 기존 핵심 피처로 계속 진행)
         optional_macros = {
@@ -594,6 +887,8 @@ class StockAIAgentV3:
         df = df.ffill().dropna()
         df.attrs["symbol"] = symbol
         df.attrs["market_index_label"] = "KOSPI" if is_kr else "S&P500"
+        df.attrs["sector_benchmark_symbol"] = bench_sym
+        df.attrs["sector_benchmark_label"] = bench_label
         return df
 
     @staticmethod
@@ -1332,10 +1627,12 @@ class StockAIAgentV3:
         mkt_label = df.attrs.get("market_index_label") or (
             "KOSPI" if str(df.attrs.get("symbol", "")).upper().endswith((".KS", ".KQ")) else "S&P500"
         )
+        sec_col = "SECTOR_INDEX" if "SECTOR_INDEX" in work.columns else "SOX_Index"
+        sec_label = df.attrs.get("sector_benchmark_label") or "SOX Index"
         candidates = [
             ("Close", "anchor_rel", "Price"),
             ("USD_KRW", "anchor_rel", "USD_KRW"),
-            ("SOX_Index", "anchor_rel", "SOX Index"),
+            (sec_col, "anchor_rel", sec_label),
             ("MARKET_INDEX", "anchor_rel", mkt_label),
             ("VIX", "anchor_rel", "VIX"),
             ("Volume", "mean_rel", "Volume"),
@@ -1787,15 +2084,18 @@ class StockAIAgentV3:
             feats["vol_ratio_5_20"] = np.log1p(np.clip((vol5 / vol20).fillna(1.0), 0.0, 20.0))
             feats["vol_spike"] = np.clip((vol / vol20) - 1.0, -1.0, 10.0)
 
-        # 6) 환율 & 반도체 지수
+        # 6) 환율 & 섹터 대표 지수 (SOX / QQQ / XLF 등)
         if "USD_KRW" in work.columns:
             fx = work["USD_KRW"].astype(float)
             feats["fx_ret_5d"] = fx.pct_change(5)
             feats["fx_ret_20d"] = fx.pct_change(20)
-        if "SOX_Index" in work.columns:
-            sox = work["SOX_Index"].astype(float)
-            feats["sox_ret_5d"] = sox.pct_change(5)
-            feats["sox_ret_20d"] = sox.pct_change(20)
+        sec_col = "SECTOR_INDEX" if "SECTOR_INDEX" in work.columns else ("SOX_Index" if "SOX_Index" in work.columns else None)
+        sec_label = df.attrs.get("sector_benchmark_label") or "반도체(SOX)"
+        if sec_col is not None:
+            sec_s = work[sec_col].astype(float)
+            feats["sector_ret_5d"] = sec_s.pct_change(5)
+            feats["sector_ret_20d"] = sec_s.pct_change(20)
+            feats["sector_rel_20d"] = feats["ret_20d"] - feats["sector_ret_20d"]
 
         # 7) 시장·거시 (KOSPI/S&P500, VIX, 미국채 10년)
         if "MARKET_INDEX" in work.columns:
@@ -1829,7 +2129,7 @@ class StockAIAgentV3:
             "기술지표(RSI·MACD)": ["rsi_norm", "rsi_chg5", "macd_osc_pct"],
             "거래량": ["vol_ratio_5_20", "vol_spike"],
             "환율(USD/KRW)": ["fx_ret_5d", "fx_ret_20d"],
-            "반도체(SOX)": ["sox_ret_5d", "sox_ret_20d"],
+            f"섹터({sec_label})": ["sector_ret_5d", "sector_ret_20d", "sector_rel_20d"],
             "시장·거시(지수·VIX·금리)": ["mkt_ret_5d", "mkt_ret_20d", "rel_strength_20d", "vix_level", "vix_ret_5d", "us10y_chg_5d"],
             "요일(캘린더)": ["dow_sin", "dow_cos"],
         }

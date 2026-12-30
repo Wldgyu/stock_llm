@@ -74,6 +74,76 @@ def forecast_validity(data_date, target_date, symbol, now=None):
         return False, f'T+1 목표일 {target_date}의 장이 이미 시작됐습니다.'
     return True, '최신 확정 일봉 기준, T+1 개장 전'
 
+
+def market_session_status(symbol, now=None):
+    """Return current exchange session status and recommended analysis scope."""
+    now = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
+    if now.tzinfo is None:
+        now = now.tz_localize('UTC')
+    else:
+        now = now.tz_convert('UTC')
+    try:
+        calendar = calendar_for(symbol)
+        local_now = now.tz_convert(calendar.tz)
+        local_day = local_now.date()
+        schedule = calendar.schedule(
+            start_date=pd.Timestamp(local_day) - pd.Timedelta(days=14),
+            end_date=pd.Timestamp(local_day) + pd.Timedelta(days=14),
+        )
+        completed = schedule[schedule['market_close'] <= now]
+        future = schedule[schedule['market_close'] > now]
+        latest_completed = str(completed.index[-1].date()) if not completed.empty else None
+        if future.empty:
+            return {
+                'state': 'closed',
+                'label': '장마감',
+                'official_allowed': True,
+                'recommended_scope': 'official',
+                'latest_completed_date': latest_completed,
+                'next_trading_date': None,
+                'next_official_kst': None,
+                'reason': '정규장 마감 상태 · 공식 다음날 분석 가능',
+            }
+        next_row = future.iloc[0]
+        next_date = str(future.index[0].date())
+        next_open = next_row['market_open']
+        next_close = next_row['market_close']
+        if now >= next_open:
+            close_kst = next_close.tz_convert('Asia/Seoul').strftime('%m/%d %H:%M KST')
+            return {
+                'state': 'open',
+                'label': '장중 거래 중',
+                'official_allowed': False,
+                'recommended_scope': 'intraday',
+                'latest_completed_date': latest_completed,
+                'next_trading_date': next_date,
+                'next_official_kst': close_kst,
+                'reason': f'정규장 진행 중 · 장중 참고 분석 권장 (공식 분석은 {close_kst} 마감 후 가능)',
+            }
+        same_day = next_open.tz_convert(calendar.tz).date() == local_day
+        open_kst = next_open.tz_convert('Asia/Seoul').strftime('%m/%d %H:%M KST')
+        return {
+            'state': 'pre_open' if same_day else 'closed',
+            'label': '장전 대기' if same_day else '장마감',
+            'official_allowed': True,
+            'recommended_scope': 'official',
+            'latest_completed_date': latest_completed,
+            'next_trading_date': next_date,
+            'next_official_kst': None,
+            'reason': f'개장({open_kst}) 전 · 공식 다음날 분석 가능',
+        }
+    except Exception:
+        return {
+            'state': 'unknown',
+            'label': '상태 미확인',
+            'official_allowed': True,
+            'recommended_scope': 'official',
+            'latest_completed_date': None,
+            'next_trading_date': None,
+            'next_official_kst': None,
+            'reason': '거래소 일정 확인 불가',
+        }
+
 def completed_bars(frame,symbol,now=None):
     if frame.empty:
         return frame

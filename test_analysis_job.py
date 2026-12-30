@@ -18,7 +18,10 @@ class FakeThread:
 class AnalysisJobTests(unittest.TestCase):
     def setUp(self):
         self.client = app.app.test_client()
-        app._analysis_job = {"status": "idle", "name": None, "mode": None, "message": ""}
+        app._analysis_job = {"status": "idle", "name": None, "symbol": None, "mode": None, "scope": "official", "message": ""}
+        app._analysis_queue.clear()
+        app._analysis_recent.clear()
+        app._analysis_worker_thread = None
         self.poller = patch.object(app, 'start_price_poller', lambda: None)
         self.poller.start()
 
@@ -29,14 +32,29 @@ class AnalysisJobTests(unittest.TestCase):
         return self.client.post('/api/analysis-job', json=payload,
                                 environ_overrides={'REMOTE_ADDR': address})
 
-    def test_local_start_and_duplicate_prevention(self):
+    def test_local_start_queue_and_duplicate_prevention(self):
         with patch.object(app.threading, 'Thread', FakeThread):
             response = self.post({'name': '삼성전자', 'mode': 'professional'})
             self.assertEqual(response.status_code, 202)
             self.assertEqual(response.json['status'], 'running')
             self.assertEqual(response.json['symbol'], '005930.KS')
+            # 동일 종목 중복 요청은 409로 차단
+            dup = self.post({'name': '삼성전자', 'mode': 'simple'})
+            self.assertEqual(dup.status_code, 409)
+            # 다른 종목 요청은 대기열(queue)에 등록
+            queued = self.post({'name': '인텔', 'mode': 'simple', 'scope': 'intraday'})
+            self.assertEqual(queued.status_code, 202)
+            self.assertTrue(queued.json['queued'])
+            self.assertEqual(queued.json['queue_length'], 1)
+            self.assertEqual(queued.json['queue'][0]['scope'], 'intraday')
+            # 이미 대기열에 있는 종목 중복 요청도 409 차단
             self.assertEqual(self.post({'name': '인텔', 'mode': 'simple'}).status_code, 409)
             self.assertEqual(self.client.get('/api/analysis-job').json['name'], '삼성전자')
+            # 대기열 취소
+            cleared = self.client.delete('/api/analysis-job/queue', environ_overrides={'REMOTE_ADDR': '127.0.0.1'})
+            self.assertEqual(cleared.status_code, 200)
+            self.assertEqual(cleared.json['removed'], 1)
+            self.assertEqual(cleared.json['queue_length'], 0)
 
     def test_dynamic_searched_stock_analysis_job(self):
         with patch.object(app.threading, 'Thread', FakeThread):

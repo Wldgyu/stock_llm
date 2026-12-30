@@ -5,11 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="실시간 주가와 ML·LLM 분석을 결합한 주식 대시보드">
   <title>Stock AI Dashboard</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-color-mode="us">
   <div class="app-wrapper">
+    <!-- ══════════════════ 상단 네비게이션 (슬림 통합) ══════════════════ -->
     <nav class="navbar">
       <button class="navbar-brand" id="home-button" type="button">
         <span class="navbar-logo">📈</span>
@@ -18,15 +22,37 @@
           <span class="navbar-subtitle">LSTM · TabPFN · LLM</span>
         </span>
       </button>
+
       <div class="navbar-status">
-        <button class="nav-pill-btn" id="open-schedule-button" type="button">⏰ 예약분석</button>
-        <button class="nav-pill-btn" id="open-portfolio-button" type="button">💼 모의투자</button>
-        <span class="status-dot" id="status-dot"></span>
-        <span id="status-text">연결 확인 중...</span>
-        <span class="server-time" id="server-time">--:--:--</span>
+        <!-- 글로벌 분석 진행 배지 (진행/대기 중일 때만 표시) -->
+        <div class="global-job-wrap" id="global-job-wrap" hidden>
+          <button class="global-job-badge" id="global-job-badge" type="button" title="분석 작업 현황 보기">
+            <span class="job-pulse-dot"></span>
+            <span id="global-job-text">분석 중...</span>
+          </button>
+          <div class="queue-popover" id="queue-popover" hidden>
+            <div class="queue-popover-head">
+              <strong>⚡ AI 분석 작업 현황</strong>
+              <button class="popover-close-btn" id="close-queue-popover" type="button" aria-label="닫기">✕</button>
+            </div>
+            <div class="queue-popover-body" id="queue-popover-body"></div>
+          </div>
+        </div>
+
+        <button class="nav-pill-btn" id="open-portfolio-button" type="button" title="모의투자 포트폴리오 열기">
+          <span id="nav-paper-summary">💼 모의투자</span>
+        </button>
+        <button class="nav-pill-btn" id="open-schedule-button" type="button" title="평일 예약 자동 분석">⏰ 예약</button>
+        <button class="nav-pill-btn color-mode-btn" id="color-mode-btn" type="button" title="등락 색상 전환 (미국식 녹/적 ↔ 한국식 적/청)">🇺🇸 녹/적</button>
+        <div class="nav-server-chip" title="서버 상태">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="nav-status-label" id="status-text">연결 중</span>
+          <span class="server-time" id="server-time">--:--:--</span>
+        </div>
       </div>
     </nav>
 
+    <!-- 슬림 거시지표 티커 바 -->
     <section class="macro-ticker-bar" id="macro-ticker-bar" aria-label="시장 거시지표 요약">
       <div class="macro-ticker-items" id="macro-ticker-items">
         <span class="macro-loading">시장 지표 불러오는 중...</span>
@@ -37,12 +63,13 @@
       </div>
     </section>
 
+    <!-- 예약 자동 분석 드로어 -->
     <section class="schedule-drawer" id="schedule-drawer" hidden aria-label="정기 자동 분석 설정">
       <div class="schedule-drawer-inner">
-        <div class="schedule-title">⏰ 평일 자동 분석 스케줄</div>
+        <div class="schedule-title">⏰ 평일 자동 분석</div>
         <label class="schedule-field">
           <input type="checkbox" id="schedule-enabled">
-          <span>자동 실행 (월~금 1회)</span>
+          <span>월~금 자동 실행</span>
         </label>
         <label class="schedule-field">
           <span>시각</span>
@@ -60,17 +87,49 @@
       </div>
     </section>
 
-    <!-- ══════════════════ 메인 화면 ══════════════════ -->
+    <!-- ══════════════════ 메인 화면 (첫 화면 즉시 종목 노출) ══════════════════ -->
     <main class="page main-page active" id="main-page">
-      <section class="home-top-bar">
-        <div class="home-heading">
-          <h1 class="section-title">
-            종목 현황
-            <span class="section-badge" id="watchlist-count">6개 종목</span>
-          </h1>
+      <!-- 접이식 모의투자 대시보드 (네비바 💼 버튼으로 열기/닫기) -->
+      <section class="paper-dashboard-section" id="paper-dashboard-section" hidden aria-labelledby="paper-dashboard-title">
+        <div class="paper-dashboard-header">
+          <div>
+            <h2 class="paper-dashboard-title" id="paper-dashboard-title">💼 모의투자 포트폴리오</h2>
+            <span class="paper-sub-note" id="paper-fx-note">원화 기준 실시간 평가 · 수수료 0.10% 반영</span>
+          </div>
+          <div class="paper-header-actions">
+            <button class="paper-action-btn" id="paper-toggle-history-btn" type="button">거래 내역</button>
+            <button class="paper-action-btn danger" id="paper-reset-btn" type="button">계좌 초기화</button>
+            <button class="paper-action-btn" id="paper-close-btn" type="button">접기 ▴</button>
+          </div>
+        </div>
+        <div class="paper-summary-grid" id="paper-summary-grid"></div>
+        <div class="paper-equity-chart-wrap" id="paper-equity-chart-wrap" hidden>
+          <div class="paper-sub-header">
+            <span>📈 일별 총자산 추이</span>
+            <span id="paper-review-note" class="paper-sub-note"></span>
+          </div>
+          <div class="paper-equity-canvas-box"><canvas id="paper-equity-chart"></canvas></div>
+        </div>
+        <div class="paper-positions-wrap" id="paper-positions-wrap"></div>
+        <div class="paper-pending-wrap" id="paper-pending-wrap" hidden></div>
+        <div class="paper-trades-wrap" id="paper-trades-wrap" hidden></div>
+      </section>
+
+      <!-- 통합 컨트롤 바 (탭 · 검색 · 정렬 · 전체 분석 한 줄에 압축) -->
+      <section class="home-control-bar">
+        <div class="home-control-left">
+          <div class="stocks-filter-tabs" id="stocks-filter-bar" role="tablist" aria-label="종목 목록 전환">
+            <button class="stocks-filter-btn active" id="filter-watchlist-btn" type="button" role="tab" data-view="watchlist">
+              관심 종목 <span class="filter-count" id="filter-watchlist-count">6</span>
+            </button>
+            <button class="stocks-filter-btn" id="filter-holdings-btn" type="button" role="tab" data-view="holdings">
+              💼 보유주식 <span class="filter-count" id="filter-holdings-count">0</span>
+            </button>
+          </div>
           <span class="timestamp-label" id="last-update"></span>
         </div>
-        <section class="stock-search-section" aria-label="주식 검색">
+
+        <div class="stock-search-section" id="stock-search-section" aria-label="주식 검색">
           <form class="stock-search-form" id="stock-search-form" role="search">
             <span class="stock-search-icon" aria-hidden="true">⌕</span>
             <input
@@ -86,78 +145,74 @@
           </form>
           <div class="stock-search-status" id="stock-search-status"></div>
           <div class="stock-search-results" id="stock-search-results" hidden></div>
-        </section>
-      </section>
-
-      <!-- 접이식 모의투자 요약 바 -->
-      <section class="paper-compact-bar" id="paper-compact-bar" aria-label="모의투자 요약">
-        <div class="paper-compact-info" id="paper-compact-info">
-          <span>💼 모의투자 포트폴리오 불러오는 중...</span>
         </div>
-        <button class="paper-action-btn" id="paper-expand-btn" type="button">포트폴리오 펼치기 ▾</button>
-      </section>
 
-      <section class="paper-dashboard-section" id="paper-dashboard-section" hidden aria-labelledby="paper-dashboard-title">
-        <div class="paper-dashboard-header">
-          <div>
-            <h2 class="paper-dashboard-title" id="paper-dashboard-title">💼 모의투자 포트폴리오</h2>
-            <span class="paper-sub-note" id="paper-fx-note">원화 기준 실시간 평가 · 수수료 0.10% 반영</span>
-          </div>
-          <div class="paper-header-actions">
-            <button class="paper-action-btn" id="paper-toggle-history-btn" type="button">거래 내역 보기</button>
-            <button class="paper-action-btn danger" id="paper-reset-btn" type="button">계좌 초기화</button>
-          </div>
-        </div>
-        <div class="paper-summary-grid" id="paper-summary-grid"></div>
-        <div class="paper-positions-wrap" id="paper-positions-wrap"></div>
-        <div class="paper-trades-wrap" id="paper-trades-wrap" hidden></div>
-      </section>
-
-      <div class="stocks-filter-bar" id="stocks-filter-bar" role="tablist" aria-label="종목 목록 보기 전환">
-        <div class="stocks-filter-tabs">
-          <button class="stocks-filter-btn active" id="filter-watchlist-btn" type="button" role="tab" data-view="watchlist">
-            관심 종목 <span class="filter-count" id="filter-watchlist-count">6</span>
-          </button>
-          <button class="stocks-filter-btn" id="filter-holdings-btn" type="button" role="tab" data-view="holdings">
-            💼 보유주식 <span class="filter-count" id="filter-holdings-count">0</span>
-          </button>
-        </div>
-        <label class="stocks-sort-wrap">
-          <span>정렬</span>
-          <select id="stocks-sort-select" aria-label="종목 정렬 기준">
+        <div class="home-control-right">
+          <select class="compact-select" id="stocks-sort-select" aria-label="종목 정렬 기준">
             <option value="default">기본순</option>
             <option value="score_desc">AI 점수 높은순</option>
             <option value="pct_desc">등락률 높은순</option>
             <option value="pct_asc">등락률 낮은순</option>
-            <option value="rsi_asc">RSI 낮은순 (과매도)</option>
+            <option value="rsi_asc">RSI 낮은순</option>
           </select>
-        </label>
-      </div>
+
+          <div class="batch-run-wrap">
+            <button class="batch-run-btn" id="batch-run-toggle" type="button" title="관심종목 일괄 분석 실행">⚡ 전체 분석</button>
+            <div class="batch-popover" id="batch-popover" hidden>
+              <div class="batch-popover-title">관심종목 일괄 분석</div>
+              <label class="batch-field">
+                <span>AI 모델</span>
+                <select id="batch-mode-select">
+                  <option value="simple">간단 · Gemma4 12B</option>
+                  <option value="professional">전문 · NVIDIA</option>
+                </select>
+              </label>
+              <label class="batch-field">
+                <span>분석 유형</span>
+                <select id="batch-scope-select">
+                  <option value="auto">자동 (장중→참고 / 마감→공식)</option>
+                  <option value="official">장마감 공식 예측만</option>
+                  <option value="intraday">장중 참고 브리핑</option>
+                </select>
+              </label>
+              <button class="batch-confirm-btn" id="batch-run-confirm" type="button">대기열 등록 및 시작</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <div class="stocks-grid" id="stocks-grid" aria-live="polite"></div>
     </main>
 
-    <!-- ══════════════════ 종목 상세 화면 (결과 중심) ══════════════════ -->
+    <!-- ══════════════════ 종목 상세 화면 (심플 3탭 + 빠른 주문 드로어) ══════════════════ -->
     <main class="page detail-page" id="detail-page">
       <div class="detail-main">
-        <!-- 상단 액션 바: 뒤로가기 + 바로 분석 실행 -->
+        <!-- 상단 액션 바 -->
         <div class="detail-actions">
           <div class="detail-actions-left">
             <button class="back-btn" id="back-button" type="button">← 목록</button>
-            <button class="watchlist-toggle-btn" id="detail-watchlist-btn" type="button" title="관심종목 추가/해제">☆ 관심종목</button>
+            <button class="watchlist-toggle-btn" id="detail-watchlist-btn" type="button">☆ 관심종목</button>
+            <span class="session-badge" id="detail-session-badge" hidden>장 상태 확인 중</span>
           </div>
-          <div class="ai-run-controls inline-run-controls" id="ai-run-controls">
-            <select id="ai-analysis-mode" aria-label="분석 방식">
-              <option value="simple">간단 · Gemma4 12B</option>
-              <option value="professional">전문 · NVIDIA</option>
-            </select>
-            <button class="ai-btn" id="ai-run-button" type="button">
-              <span class="ai-btn-icon">⚡</span>
-              AI 분석 실행
-            </button>
+
+          <div class="detail-actions-right">
+            <div class="ai-run-controls inline-run-controls" id="ai-run-controls">
+              <select id="ai-analysis-scope" aria-label="분석 유형" title="공식(장마감 다음날 예측) vs 장중 참고 브리핑">
+                <option value="auto">자동 판별</option>
+                <option value="official">🌙 장마감 공식</option>
+                <option value="intraday">⚡ 장중 참고</option>
+              </select>
+              <select id="ai-analysis-mode" aria-label="AI 모델">
+                <option value="simple">간단 · Gemma4</option>
+                <option value="professional">전문 · NVIDIA</option>
+              </select>
+              <button class="ai-btn" id="ai-run-button" type="button">⚡ AI 분석</button>
+            </div>
+            <button class="quick-trade-open-btn" id="open-quick-trade-btn" type="button">💼 빠른 주문</button>
           </div>
         </div>
 
-        <!-- 진행률 바 (분석 실행 중에만 표시) -->
+        <!-- 진행률 배너 (분석 실행 중에만 표시) -->
         <div class="ai-progress-banner" id="ai-progress-banner" hidden>
           <div class="ai-progress-top">
             <p id="ai-run-status" role="status" aria-live="polite"></p>
@@ -175,6 +230,7 @@
               <h2 class="detail-name" id="detail-name">—</h2>
               <span class="detail-symbol" id="detail-symbol">—</span>
               <span class="card-trend-badge detail-trend" id="detail-trend">—</span>
+              <span class="scope-tag" id="detail-scope-tag" hidden></span>
             </div>
             <div class="analysis-close" id="analysis-close"></div>
           </div>
@@ -187,11 +243,17 @@
           </div>
         </header>
 
-        <!-- ★ 핵심 분석 결과 히어로 카드 (가장 먼저, 가장 잘 보이게!) ★ -->
+        <!-- 장중 참고 브리핑 배너 (장중 분석 결과일 때만 표시) -->
+        <section class="intraday-brief-banner" id="intraday-brief-banner" hidden aria-label="장중 참고 스냅샷"></section>
+
+        <!-- ★ 핵심 분석 결과 히어로 카드 (압축 결론 + 3인 점수 바 + 앙상블/모델 예측) ★ -->
         <section class="result-hero-section" id="result-hero-section" aria-label="AI 분석 핵심 요약">
           <div class="result-hero-grid">
             <div class="hero-verdict-card" id="hero-verdict-card">
-              <div class="hero-card-label">AI 최종 종합 판단</div>
+              <div class="hero-card-label">
+                <span>AI 최종 종합 판단</span>
+                <span class="hero-forecast-meta" id="hero-verdict-meta"></span>
+              </div>
               <div class="hero-verdict-body" id="hero-verdict-body">
                 <p class="hero-empty-note">저장된 AI 분석 결과를 불러오는 중...</p>
               </div>
@@ -206,15 +268,14 @@
           </div>
         </section>
 
-        <!-- 심플 4탭 네비게이션 -->
+        <!-- 심플 3탭 네비게이션 -->
         <nav class="detail-main-tabs" id="detail-main-tabs" role="tablist" aria-label="종목 상세 섹션 전환">
           <button class="detail-main-tab active" type="button" role="tab" data-section="report">🤖 AI 분석 리포트</button>
           <button class="detail-main-tab" type="button" role="tab" data-section="chart">📈 차트 · 기업지표</button>
           <button class="detail-main-tab" type="button" role="tab" data-section="backtest">🧪 백테스트 · 적중률</button>
-          <button class="detail-main-tab" type="button" role="tab" data-section="trade">💼 모의투자 주문</button>
         </nav>
 
-        <!-- ── 탭 1: AI 분석 리포트 (기본) ── -->
+        <!-- ── 탭 1: AI 분석 리포트 (히어로 중복 제거, 전문가 2단 비교 중심) ── -->
         <section class="detail-tab-pane active" id="pane-report">
           <div class="report-block" id="ai-report-container">
             <div id="ai-panel-content"></div>
@@ -227,7 +288,7 @@
             </div>
             <div class="ai-qa-chips" id="ai-qa-chips">
               <button class="ai-qa-chip" type="button" data-q="현재 최종 판단에 대한 핵심 반론(Devil's Advocate)과 최악 시나리오 3가지를 짚어줘.">😈 반론·최악 시나리오</button>
-              <button class="ai-qa-chip" type="button" data-q="LSTM과 TabPFN의 예측 방향·신뢰구간·XAI 차이를 쉽게 비교 설명해줘.">🔀 LSTM vs TabPFN</button>
+              <button class="ai-qa-chip" type="button" data-q="LSTM, TabPFN, 앙상블 예측의 차이와 신뢰구간 의미를 쉽게 설명해줘.">🔀 모델 예측 비교</button>
               <button class="ai-qa-chip" type="button" data-q="실적발표 일정과 수집된 뉴스 기준 단기(1~7일) 핵심 리스크만 요약해줘.">📰 실적·뉴스 리스크</button>
             </div>
             <div class="ai-qa-messages" id="ai-qa-messages"></div>
@@ -243,7 +304,7 @@
           </div>
         </section>
 
-        <!-- ── 탭 2: 차트 · 기업지표 ── -->
+        <!-- ── 탭 2: 차트 · 기업지표 (Lightweight Charts) ── -->
         <section class="detail-tab-pane" id="pane-chart" hidden>
           <section class="fundamentals-section" id="fundamentals-section" hidden aria-label="기업 펀더멘털 및 실적 일정">
             <div class="fundamentals-strip" id="fundamentals-strip"></div>
@@ -280,7 +341,7 @@
                     <button class="overlay-chip active" type="button" data-overlay="avg">평단가</button>
                     <button class="overlay-chip active" type="button" data-overlay="pred">AI 예측</button>
                     <span class="overlay-sep"></span>
-                    <button class="overlay-chip" id="toggle-oscillators-btn" type="button">RSI · MACD 펼치기</button>
+                    <button class="overlay-chip" id="toggle-oscillators-btn" type="button">RSI · MACD</button>
                   </div>
                 </div>
               </div>
@@ -293,9 +354,10 @@
               <div class="live-price-panel">
                 <span class="panel-label" id="price-panel-label">CANDLE · MA · AI 예측</span>
                 <div class="chart-loading" id="chart-loading"><span class="spinner"></span></div>
-                <canvas id="live-price-chart"></canvas>
+                <div class="lw-chart-host" id="lw-price-chart"></div>
+                <canvas id="live-price-chart" hidden></canvas>
               </div>
-              <div class="live-volume-panel">
+              <div class="live-volume-panel" id="fallback-volume-panel" hidden>
                 <span class="panel-label">VOLUME</span>
                 <canvas id="live-volume-chart" aria-label="거래량 차트"></canvas>
               </div>
@@ -321,7 +383,9 @@
           </div>
           <div class="backtest-sub-block">
             <div class="realized-header-row">
-              <h3 class="section-subtitle">🎯 사후 실제 종가 비교 (LLM · ML 적중률)</h3>
+              <div>
+                <h3 class="section-subtitle">🎯 사후 실제 종가 비교 (공식 장마감 분석만 집계)</h3>
+              </div>
               <label class="horizon-label">비교 기간
                 <select id="forecast-horizon">
                   <option value="1">T+1</option>
@@ -333,39 +397,111 @@
             <div id="t1-realized-results" aria-live="polite"></div>
           </div>
         </section>
-
-        <!-- ── 탭 4: 모의투자 주문 ── -->
-        <section class="detail-tab-pane" id="pane-trade" hidden>
-          <section class="paper-trade-section" id="paper-trade-section" aria-labelledby="paper-trade-title">
-            <div class="paper-trade-header">
-              <div>
-                <h3 class="chart-title" id="paper-trade-title">💼 모의투자 주문 (가상 시드머니)</h3>
-                <span class="paper-sub-note" id="paper-trade-balance">가상 현금 불러오는 중...</span>
-              </div>
-              <span class="paper-holding-badge" id="paper-trade-holding">보유 0주</span>
-            </div>
-            <div class="paper-order-controls">
-              <label class="paper-qty-label" for="paper-order-qty">수량 (주)</label>
-              <input class="paper-qty-input" id="paper-order-qty" type="number" min="0.01" step="1" value="1">
-              <div class="paper-quick-btns">
-                <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="10">현금 10%</button>
-                <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="25">현금 25%</button>
-                <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="50">현금 50%</button>
-                <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="100">최대 매수</button>
-                <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="50">보유 50%</button>
-                <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="100">전량 매도</button>
-              </div>
-              <span class="paper-estimate" id="paper-order-estimate">예상 금액 —</span>
-              <div class="paper-submit-btns">
-                <button class="paper-buy-btn" id="paper-buy-btn" type="button">매수</button>
-                <button class="paper-sell-btn" id="paper-sell-btn" type="button">매도</button>
-              </div>
-            </div>
-            <p class="paper-order-status" id="paper-order-status" role="status" aria-live="polite"></p>
-          </section>
-        </section>
       </div>
     </main>
+  </div>
+
+  <!-- ══════════════════ 우측 슬라이드오버 빠른 주문 드로어 ══════════════════ -->
+  <div class="drawer-backdrop" id="trade-drawer-backdrop" hidden></div>
+  <aside class="quick-trade-drawer" id="quick-trade-drawer" hidden aria-label="모의투자 빠른 주문">
+    <div class="drawer-header">
+      <div>
+        <strong id="drawer-stock-title">💼 빠른 주문</strong>
+        <span class="paper-sub-note" id="paper-trade-balance">가상 현금 불러오는 중...</span>
+      </div>
+      <button class="popover-close-btn" id="close-quick-trade-btn" type="button" aria-label="닫기">✕</button>
+    </div>
+
+    <div class="drawer-holding-strip">
+      <span id="paper-trade-holding">보유 0주</span>
+      <span id="drawer-ai-badge" class="drawer-ai-badge">AI —</span>
+    </div>
+
+    <div class="drawer-mode-tabs" id="drawer-mode-tabs">
+      <button class="drawer-mode-tab active" type="button" data-order-tab="market">시장가 즉시</button>
+      <button class="drawer-mode-tab" type="button" data-order-tab="pending">지정가 · 익절/손절</button>
+    </div>
+
+    <!-- 시장가 즉시 주문 -->
+    <div class="drawer-order-panel" id="drawer-market-panel">
+      <div class="drawer-field">
+        <label for="paper-order-qty">수량 (주)</label>
+        <input class="paper-qty-input" id="paper-order-qty" type="number" min="0.01" step="1" value="1">
+      </div>
+      <div class="paper-quick-btns">
+        <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="10">현금 10%</button>
+        <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="25">25%</button>
+        <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="50">50%</button>
+        <button class="paper-quick-btn" type="button" data-quick-mode="buy" data-pct="100">최대</button>
+        <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="50">보유 50%</button>
+        <button class="paper-quick-btn sell-quick" type="button" data-quick-mode="sell" data-pct="100">전량</button>
+      </div>
+      <div class="drawer-field">
+        <label for="paper-order-memo">투자 메모 (선택 · AI 점수 자동 기록)</label>
+        <input class="drawer-text-input" id="paper-order-memo" type="text" maxlength="200" placeholder="예: 지지선 반등 확인 후 분할 매수">
+      </div>
+      <div class="paper-estimate" id="paper-order-estimate">예상 금액 —</div>
+      <div class="paper-submit-btns">
+        <button class="paper-buy-btn" id="paper-buy-btn" type="button">매수 체결</button>
+        <button class="paper-sell-btn" id="paper-sell-btn" type="button">매도 체결</button>
+      </div>
+    </div>
+
+    <!-- 지정가 · 익절 · 손절 예약 주문 -->
+    <div class="drawer-order-panel" id="drawer-pending-panel" hidden>
+      <div class="drawer-field">
+        <label for="pending-trigger-type">예약 유형</label>
+        <select class="drawer-select" id="pending-trigger-type">
+          <option value="limit_buy">지정가 매수 (목표가 이하 도달 시)</option>
+          <option value="take_profit">목표가 익절 매도 (목표가 이상 도달 시)</option>
+          <option value="stop_loss">손절 매도 (목표가 이하 도달 시)</option>
+        </select>
+      </div>
+      <div class="drawer-field-row">
+        <div class="drawer-field">
+          <label for="pending-target-price">목표 가격</label>
+          <input class="paper-qty-input" id="pending-target-price" type="number" min="0.01" step="any" placeholder="목표가">
+        </div>
+        <div class="drawer-field">
+          <label for="pending-order-qty">수량 (주)</label>
+          <input class="paper-qty-input" id="pending-order-qty" type="number" min="0.01" step="1" value="1">
+        </div>
+      </div>
+      <div class="drawer-field">
+        <label for="pending-order-memo">예약 메모 (선택)</label>
+        <input class="drawer-text-input" id="pending-order-memo" type="text" maxlength="200" placeholder="예: 20일 지지선 지정가 대기">
+      </div>
+      <button class="paper-buy-btn full-width" id="pending-submit-btn" type="button">예약 주문 등록</button>
+    </div>
+
+    <p class="paper-order-status" id="paper-order-status" role="status" aria-live="polite"></p>
+
+    <div class="drawer-pending-list" id="drawer-pending-list"></div>
+  </aside>
+
+  <!-- ══════════════════ 인앱 계좌 초기화 모달 (window.prompt 대체) ══════════════════ -->
+  <div class="modal-backdrop" id="reset-modal-backdrop" hidden>
+    <div class="app-modal" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+      <div class="modal-header">
+        <h3 id="reset-modal-title">💼 모의투자 계좌 초기화</h3>
+        <button class="popover-close-btn" id="reset-modal-close" type="button" aria-label="닫기">✕</button>
+      </div>
+      <p class="modal-desc">보유 종목, 대기 예약 주문, 거래 내역과 자산 추이가 초기화됩니다.</p>
+      <label class="drawer-field">
+        <span>초기 가상 시드머니 (원)</span>
+        <input class="paper-qty-input" id="reset-initial-cash" type="number" min="100000" max="10000000000" step="1000000" value="30000000">
+      </label>
+      <div class="modal-presets">
+        <button class="paper-quick-btn" type="button" data-seed="10000000">1천만</button>
+        <button class="paper-quick-btn" type="button" data-seed="30000000">3천만</button>
+        <button class="paper-quick-btn" type="button" data-seed="50000000">5천만</button>
+        <button class="paper-quick-btn" type="button" data-seed="100000000">1억</button>
+      </div>
+      <div class="modal-actions">
+        <button class="paper-action-btn" id="reset-modal-cancel" type="button">취소</button>
+        <button class="paper-action-btn danger" id="reset-modal-confirm" type="button">초기화 실행</button>
+      </div>
+    </div>
   </div>
 
   <script src="t1_report.js"></script>

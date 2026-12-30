@@ -30,7 +30,8 @@ def forecast_history(connection, name, horizon, unique_targets=False):
         if field not in columns:
             connection.execute(f'ALTER TABLE analysis_log ADD COLUMN {field} {kind}')
     connection.commit()
-    rows=[dict(r) for r in connection.execute('SELECT * FROM analysis_log WHERE name=? ORDER BY timestamp DESC, id DESC',(name,))]
+    scope_filter = " AND (analysis_scope IS NULL OR analysis_scope != 'intraday')" if 'analysis_scope' in columns else ""
+    rows=[dict(r) for r in connection.execute(f'SELECT * FROM analysis_log WHERE name=?{scope_filter} ORDER BY timestamp DESC, id DESC',(name,))]
     if not rows:return []
     symbol=rows[0]['symbol']
     calendar=calendar_for(symbol)
